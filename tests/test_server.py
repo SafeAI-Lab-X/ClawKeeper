@@ -15,7 +15,11 @@ from clawkeeper_core.server import app
 
 
 @pytest.fixture
-def client():
+def client(tmp_path, monkeypatch):
+    from clawkeeper_core import server as server_module
+    from clawkeeper_core.event_store import EventStore
+
+    monkeypatch.setattr(server_module, "_event_store", EventStore(tmp_path / "events.sqlite3"))
     return TestClient(app)
 
 
@@ -90,10 +94,13 @@ def test_event_acknowledges(client):
     r = client.post("/v1/event", json={
         "kind": "tool_start",
         "agent_id": "agent-1",
+        "task_id": "task-1",
         "payload": {"name": "bash"},
     })
     assert r.status_code == 200
-    assert r.json() == {"ok": True}
+    body = r.json()
+    assert body["ok"] is True
+    assert isinstance(body["event_id"], str) and body["event_id"]
 
 
 # ── /v1/scan/logs ─────────────────────────────────────────────────────────

@@ -25,3 +25,6 @@ tests/redteam/workspaces/
 
 # Locally generated uv dependency lockfile
 uv.lock
+
+# Local HTTP telemetry database
+/.clawkeeper/

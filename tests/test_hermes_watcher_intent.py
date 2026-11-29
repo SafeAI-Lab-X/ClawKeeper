@@ -150,6 +150,26 @@ def test_sessions_keep_separate_intents_and_call_histories(hermes_watcher):
     ]
 
 
+@pytest.mark.parametrize("session_args", [{}, {"session_id": ""}])
+def test_unscoped_call_requires_one_operator_decision_with_multiple_sessions(
+    hermes_watcher, monkeypatch, session_args
+):
+    params = {"tool_name": "terminal", "args": {"command": "pwd"}, **session_args}
+    hermes_watcher.attach("first", None)
+    assert hermes_watcher.invoke("pre_tool_call", **params) == []
+    assert [r["session_id"] for r in hermes_watcher.requests] == ["first"]
+
+    hermes_watcher.attach("second", None)
+    with monkeypatch.context() as patch:
+        sync = Mock(side_effect=AssertionError("unscoped call must not sync"))
+        patch.setattr(WatcherClient, "sync_rules", sync)
+        decision, = hermes_watcher.invoke("pre_tool_call", **params)
+        assert decision["action"] == "block" and "ask operator" in decision["message"]
+        sync.assert_not_called()
+    assert hermes_watcher.invoke("pre_tool_call", **{**params, "session_id": "second"}) == []
+    assert [r["session_id"] for r in hermes_watcher.requests] == ["first", "second"]
+
+
 def test_real_turn_hook_captures_input_without_an_agent_history_attribute(hermes_watcher):
     agent, _ = hermes_watcher.attach("runtime", None)
     del agent.conversation_history

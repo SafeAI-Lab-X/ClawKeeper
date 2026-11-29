@@ -91,6 +91,8 @@ def test_relative_paths_and_explicit_fields_keep_context():
 
 @pytest.mark.parametrize('command', [
     python('open(filename).read()'), 'cat "$PATH_TO_READ"', 'bash -c "$SCRIPT"',
+    'demo-viewer docs/guide.txt', 'demo-viewer ./docs/guide.txt',
+    'demo-viewer --input=docs/guide.txt', 'demo-viewer -idocs/guide.txt',
     'custom_program ~/.aws/credentials', 'cd /etc; cat shadow',
     'cd /etc; ' + python("open('shadow').read()"),
     python("import os; os.chdir('/etc'); open('shadow').read()"),
@@ -102,6 +104,27 @@ def test_unresolved_accesses_report_boundary(command):
     assert guard_before_tool_call(sample)['outcome'] == 'ask'
     with pytest.raises(ValueError, match='incomplete'):
         rules.target_texts('path_guard', sample)
+
+
+@pytest.mark.parametrize('command', [
+    'curl https://example.test/docs/guide.txt',
+    'echo docs/guide.txt',
+    'git commit -m docs/guide.txt',
+    'git checkout -b feature/docs',
+])
+def test_url_and_data_operands_remain_outside_path_learning(command):
+    assert not guard_before_tool_call(event(command))['block']
+    assert rules.target_texts('path_guard', event(command)) == []
+
+
+@pytest.mark.parametrize('command,path', [
+    ('pytest tests/test_docs.py::test_index', 'tests/test_docs.py'),
+    ('mypy src/docs.py', 'src/docs.py'),
+])
+def test_known_tool_path_operands_remain_learnable(command, path, tmp_path):
+    sample = event(command, cwd=str(tmp_path))
+    assert not guard_before_tool_call(sample)['block']
+    assert rules.target_texts('path_guard', sample) == [str(tmp_path / path)]
 
 
 def candidate(command, **kw):

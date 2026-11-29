@@ -57,7 +57,9 @@ Process-global hooks ignore events carrying another session's ID. Reinstalling
 for the same agent or replacing it with a new agent for the same session
 replaces the previous ClawKeeper plugin hooks and retains captured user input,
 so each proposed call is evaluated once. Hosts must provide distinct session
-IDs for independent conversations.
+IDs for independent conversations. A tool call without a session ID uses the
+sole registered session. With multiple sessions it is blocked once and the
+operator is asked to retry with the session ID.
 
 If Hermes rotates `session_id` during compression, the new ID is treated as a
 separate Watcher session. Migrating user intent and tool history across session

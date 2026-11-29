@@ -126,6 +126,8 @@ class PublicHTTPTransport(httpx.HTTPTransport):
         decision = url_safety_guard({'params': {'url': str(request.url)}})
         if decision and decision.get('block'):
             raise UnsafeDestination(decision['reason'], request=request)
+        # Derive the wire authority from the checked URL on every redirect hop.
+        request.headers['Host'] = request.url.netloc.decode('ascii')
         return super().handle_request(request)
 
 

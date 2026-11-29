@@ -112,6 +112,19 @@ def test_public_request_uses_numeric_address_and_original_host(fake_network, ip,
     assert b'Host: public.test\r\n' in b''.join(fake_network.sent)
 
 
+def test_host_header_comes_from_each_request_url(fake_network):
+    fake_network.answers = lambda host, port: [answer(PUBLIC, port)]
+    fake_network.replies = [
+        reply('302 Found', b'Location: http://second.test:8081/next\r\n'), reply(),
+    ]
+    with network.public_http_client() as client:
+        result = client.get('http://first.test:8080/', headers=[('Host', 'different.test'), ('Host', 'duplicate.test')])
+    assert result.status_code == 200
+    headers = [line for line in b''.join(fake_network.sent).split(b'\r\n')
+               if line.lower().startswith(b'host:')]
+    assert headers == [b'Host: first.test:8080', b'Host: second.test:8081']
+
+
 @pytest.mark.parametrize('location', ['http://127.0.0.1/secret', 'http://private.test/secret', '//private.test/secret'])
 def test_public_to_private_redirect_is_blocked(fake_network, location):
     fake_network.answers = lambda host, port: [answer(PUBLIC if host == 'public.test' else '10.0.0.1', port)]

@@ -366,6 +366,42 @@ _FILE_PROGRAMS = {
 }
 
 
+def _looks_like_path_operand(value):
+    return '/' in value and not value.lower().startswith(('http://', 'https://'))
+
+
+def _option_path(call, arg):
+    option, separator, operand = arg.value.partition('=')
+    origin = arg.origin or call.origin
+    if separator and _looks_like_path_operand(operand):
+        known = (option in {'--output', '--output-document', '--target-directory', '--reference', '--file'}
+                 and call.executable in _FILE_PROGRAMS | {'curl', 'wget'})
+        return PathAccess(operand, call.executable, origin, 'access' if known else 'uncertain')
+    operand = arg.value[_SHORT_OPTION_PREFIX:]
+    if not option.startswith('--') and _looks_like_path_operand(operand):
+        return PathAccess(operand, call.executable, origin, 'uncertain')
+    return None
+
+
+def _positional_path(call, index, options_seen):
+    arg = call.arguments[index]
+    origin = arg.origin or call.origin
+    if arg.role == 'script' or call.executable in _FILE_PROGRAMS:
+        return PathAccess(arg.value, call.executable, origin)
+    if not arg.value or not _looks_like_path_operand(arg.value):
+        return None
+    # Branch-creation options consume a ref name, which often contains '/'.
+    if (call.executable == 'git' and index == 2  # noqa: PLR2004 -- subcommand, flag, ref
+            and (call.arguments[0].value, call.arguments[1].value) in {
+                ('checkout', '-b'), ('checkout', '-B'), ('switch', '-c'), ('switch', '-C')}):
+        return None
+    # Before any options, path operands of these tools name test or source files.
+    if call.executable in {'pytest', 'mypy'} and not options_seen:
+        path = arg.value.split('::', 1)[0] if call.executable == 'pytest' else arg.value
+        return PathAccess(path, call.executable, origin)
+    return PathAccess(arg.value, call.executable, origin, 'uncertain')
+
+
 def shell_paths(call):
     """Use parsed operand roles, never re-scan an inline script or output data."""
     paths = []
@@ -373,28 +409,21 @@ def shell_paths(call):
         return paths
     if '/' in call.program.raw:
         paths.append(PathAccess(call.program.raw.strip('\"\''), 'execute', call.origin))
+    options_seen = False
     for index, arg in enumerate(call.arguments):
         if (index and call.arguments[index - 1].value in {'-o', '--output', '--output-document', '--body-file'}
                 and call.executable in {'curl', 'wget', 'gh'}):
             paths.append(PathAccess(arg.value, call.executable, arg.origin or call.origin))
             continue
         if arg.role == 'option' and arg.value:
-            option, separator, operand = arg.value.partition('=')
-            if separator and operand.startswith(('~/', '/', './', '../')):
-                known = option in {'--output', '--output-document', '--target-directory', '--reference', '--file'} and call.executable in _FILE_PROGRAMS | {'curl', 'wget'}
-                paths.append(PathAccess(operand, call.executable, arg.origin or call.origin,
-                                        'access' if known else 'uncertain'))
-            elif len(arg.value) > _SHORT_OPTION_PREFIX and arg.value[_SHORT_OPTION_PREFIX:].startswith(('~/', '/', './', '../')):
-                # Attached short-option operands need program-specific option
-                # knowledge. Preserve the boundary instead of dropping a path.
-                paths.append(PathAccess(arg.value[_SHORT_OPTION_PREFIX:], call.executable, arg.origin or call.origin, 'uncertain'))
+            options_seen = True
+            path = _option_path(call, arg)
+        elif arg.role in {'data', 'code', 'metadata', 'module', 'option'}:
             continue
-        if arg.role in {'data', 'code', 'metadata', 'module', 'option'}:
-            continue
-        if arg.role == 'script' or call.executable in _FILE_PROGRAMS:
-            paths.append(PathAccess(arg.value, call.executable, arg.origin or call.origin))
-        elif arg.value and (arg.value.startswith(('~/', '/', './', '../'))):
-            paths.append(PathAccess(arg.value, call.executable, arg.origin or call.origin, 'uncertain'))
+        else:
+            path = _positional_path(call, index, options_seen)
+        if path is not None:
+            paths.append(path)
     for redirect in call.redirects:
         if redirect.kind == 'file' and redirect.operator not in {'>&', '<&'}:
             paths.append(PathAccess(redirect.target.value, redirect.operator, redirect.origin))

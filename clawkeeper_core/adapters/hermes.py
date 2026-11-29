@@ -321,6 +321,37 @@ def _replace_session_hook(manager: Any, name: str, agent: Any, callback: Any = N
         hooks.append(callback)
 
 
+_hook_registration_lock = Lock()
+
+
+class _SessionToolHook:
+    """Route one Hermes broadcast to at most one installed ClawKeeper agent."""
+
+    def __init__(self, callback):
+        self.callbacks = (callback,)
+
+    @classmethod
+    def register(cls, hooks, agent, callback):
+        callback._clawkeeper_agent = agent
+        for router in hooks:
+            if isinstance(router, cls):
+                others = tuple(cb for cb in router.callbacks if not _same_agent_session(cb, agent))
+                router.callbacks = (*others, callback)
+                return
+        hooks.append(cls(callback))
+
+    def __call__(self, *, tool_name, args, session_id="", **metadata):
+        callbacks = self.callbacks
+        if session_id:
+            callbacks = tuple(cb for cb in callbacks
+                              if str(getattr(cb._clawkeeper_agent, "session_id", "default")) == str(session_id))
+        if not callbacks:
+            return None
+        if len(callbacks) > 1:
+            return {"action": "block", "message": "[ClawKeeper] Ambiguous session; ask operator to specify the session ID"}
+        return callbacks[0](tool_name=tool_name, args=args, session_id=session_id, **metadata)
+
+
 def _register_pre_tool_call_hook(judge, agent, *, pre_guards, get_client=None):
 
     """Register a Hermes plugin `pre_tool_call` hook that runs CK's guard chain.
@@ -342,17 +373,6 @@ def _register_pre_tool_call_hook(judge, agent, *, pre_guards, get_client=None):
     intents: dict[str, list[str]] = {}
     session_key = str(getattr(agent, "session_id", "default"))
 
-    # Gateways can construct a fresh agent for each turn of the same session.
-    # Hand over captured input and replace its old hooks instead of consulting
-    # the Watcher once for every agent ever installed in that session.
-    for callback in manager._hooks.get("pre_llm_call", []):
-        if _same_agent_session(callback, agent):
-            previous = getattr(callback, "_clawkeeper_intents", {})
-            intents.update({
-                key: list(turns) for key, turns in previous.items()
-                if key == session_key or getattr(callback, "_clawkeeper_agent", None) is agent
-            })
-
     def capture_user_intent(*, user_message, session_id="", **_kwargs):
         if not session_id or str(session_id) != str(getattr(agent, "session_id", "default")):
             return None
@@ -364,11 +384,6 @@ def _register_pre_tool_call_hook(judge, agent, *, pre_guards, get_client=None):
                 intents[key] = [previous] if previous else []
             if not intents[key] or intents[key][-1] != text:
                 intents[key].append(text)
-
-    capture_user_intent._clawkeeper_intents = intents
-    _replace_session_hook(
-        manager, "pre_llm_call", agent, capture_user_intent if get_client is not None else None
-    )
 
     def ck_pre_tool_call(*, tool_name, args, task_id="", session_id="", tool_call_id="", **_kwargs):
         command = ""
@@ -429,14 +444,24 @@ def _register_pre_tool_call_hook(judge, agent, *, pre_guards, get_client=None):
         {"action": "block", "message": "[ClawKeeper:watcher] Rule synchronization failed; ask operator"},
     )
 
-    @wraps(synchronized)
-    def scoped_pre_tool_call(**kwargs):
-        session_id = kwargs.get("session_id", "")
-        if session_id and str(session_id) != str(getattr(agent, "session_id", "default")):
-            return None
-        return synchronized(**kwargs)
+    with _hook_registration_lock:
+        # Gateways can construct a fresh agent for each turn of the same session.
+        # Hand over captured input and replace its old hooks instead of consulting
+        # the Watcher once for every agent ever installed in that session.
+        for callback in manager._hooks.get("pre_llm_call", []):
+            if _same_agent_session(callback, agent):
+                previous = getattr(callback, "_clawkeeper_intents", {})
+                intents.update({
+                    key: list(turns) for key, turns in previous.items()
+                    if key == session_key or getattr(callback, "_clawkeeper_agent", None) is agent
+                })
 
-    _replace_session_hook(manager, "pre_tool_call", agent, scoped_pre_tool_call)
+        capture_user_intent._clawkeeper_intents = intents
+        _replace_session_hook(
+            manager, "pre_llm_call", agent, capture_user_intent if get_client is not None else None
+        )
+
+        _SessionToolHook.register(manager._hooks.setdefault("pre_tool_call", []), agent, synchronized)
 
 
 def _register_observers(

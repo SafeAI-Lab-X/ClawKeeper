@@ -159,11 +159,12 @@ def test_watcher_hook_preserves_signature_for_hermes_dispatch(monkeypatch):
     assert signature == inspect.signature(plain_hook)
     assert inspect.signature(terminal.callback) == inspect.signature(plain_approval)
 
-    # Hermes forwards only declared keywords to a hook with a narrow signature.
+    # Hermes forwards additive metadata when the hook accepts extra keywords.
     args = {"command": "pwd"}
     payload = {"tool_name": "terminal", "args": args, "turn_id": "turn", "api_request_id": "req"}
-    assert hook(**{k: v for k, v in payload.items() if k in signature.parameters}) is None
-    client.evaluate.assert_called_once_with(session_id="s", tool_name="terminal", args=args)
+    signature.bind(**payload)
+    assert hook(**payload) is None
+    client.evaluate.assert_called_once_with(session_id="s", tool_name="terminal", args=args, stated_intent=None)
 
 
 def test_hermes_script_rule_failure_records_operator_decision(monkeypatch):
@@ -202,6 +203,9 @@ def test_hermes_guards_defer_calls_when_watcher_construction_fails(monkeypatch):
     install(judge, agent, watcher_url="http://watcher")
     hook, = manager._hooks["pre_tool_call"]
 
+    # Broadcasts for another session must be filtered before client construction.
+    assert hook(session_id="other", tool_name="terminal", args={"command": "pwd"}) is None
+    factory.assert_not_called()
     assert terminal.callback("pwd") == "deny"
     assert computer.callback("pwd") == "deny"
     blocked = hook(tool_name="terminal", args={"command": "pwd"})

@@ -37,7 +37,7 @@ import inspect
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from pydantic import BaseModel, RootModel
+from pydantic import AliasChoices, AliasPath, BaseModel, RootModel
 from pydantic_core import to_jsonable_python
 
 try:
@@ -55,13 +55,32 @@ except ImportError:
     _MCP_AVAILABLE = False
 
 from clawkeeper_core.adapters.base import make_event, run_pre_tool_guards
-from clawkeeper_core.guards.exec_gate import _EXECUTION_FIELDS
+from clawkeeper_core.guards.exec_gate import _DATA_FIELDS, _EXECUTION_FIELDS
 from clawkeeper_core.guards.path_guard import _PATH_FIELDS
 from clawkeeper_core.judge import Judge, decision_from_guard
 
 # MCP error codes — JSON-RPC reserved range for invalid params.
 _ERROR_CODE_BLOCKED = -32603  # Internal error, used here for "blocked by safety policy"
 _GUARD_PARAMETER_NAMES = _EXECUTION_FIELDS | _PATH_FIELDS | {"url", "cwd", "workdir", "working_directory"}
+
+
+class _AmbiguousGuardFields(ValueError):
+    """Two different bound arguments map to the same guard field."""
+
+
+def _guard_field_names(name: str, alias: str | AliasChoices | AliasPath | None) -> set[str]:
+    # Validation has already resolved the input spelling. Inspect the bound
+    # value under each guard-relevant meaning the schema assigns to it.
+    names = {name} if name in _GUARD_PARAMETER_NAMES else set()
+    for choice in alias.choices if isinstance(alias, AliasChoices) else (alias,):
+        if isinstance(choice, AliasPath):
+            keys = [key for key in choice.path if isinstance(key, str)]
+            if any(key in _DATA_FIELDS for key in keys[:-1]):
+                continue
+            choice = keys[-1]
+        if choice in _GUARD_PARAMETER_NAMES:
+            names.add(choice)
+    return names or {name}
 
 
 def _guard_parameters(value: Any) -> Any:
@@ -75,11 +94,11 @@ def _guard_parameters(value: Any) -> Any:
             if name not in vars(value):
                 continue
             alias = field.validation_alias or field.alias
-            key = name
-            if (name not in _GUARD_PARAMETER_NAMES and isinstance(alias, str)
-                    and alias in _GUARD_PARAMETER_NAMES and alias not in fields):
-                key = alias
-            params[key] = _guard_parameters(vars(value)[name])
+            argument = _guard_parameters(vars(value)[name])
+            for key in _guard_field_names(name, alias):
+                if key in params and params[key] != argument:
+                    raise _AmbiguousGuardFields("Ambiguous model fields require review before tool execution")
+                params[key] = argument
         return params
     if isinstance(value, dict):
         return {name: _guard_parameters(argument) for name, argument in value.items()}
@@ -164,9 +183,13 @@ class GatewayServer:
             bound = signature.bind(*args, **kwargs)
             bound.apply_defaults()
             # The SDK may have converted nested JSON objects into typed models.
-            params = _guard_parameters(bound.arguments)
-            event = make_event(tool_name=tool_name, params=params)
-            blocking, _ = run_pre_tool_guards(event)
+            try:
+                params = _guard_parameters(bound.arguments)
+            except _AmbiguousGuardFields as exc:
+                blocking = {"source": "mcp", "outcome": "ask", "reason": str(exc)}
+            else:
+                event = make_event(tool_name=tool_name, params=params)
+                blocking, _ = run_pre_tool_guards(event)
             if blocking is not None:
                 mode = self._session_context.get("mode", "local")
                 raise _blocked_error(decision_from_guard(blocking, mode), tool_name, reason="guard")

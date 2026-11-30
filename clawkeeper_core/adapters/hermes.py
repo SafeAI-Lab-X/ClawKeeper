@@ -125,19 +125,30 @@ def install(
     import tools.terminal_tool as terminal_tool
     from tools.computer_use import tool as computer_use_tool
 
+    # Hosts with request_tool_approval share the prompt across shell, file,
+    # desktop and plugin actions. Only pre_tool_call receives the real arguments.
+    try:
+        from tools.approval import request_tool_approval
+    except ImportError:
+        request_tool_approval = None
+    hook_installed = _register_pre_tool_call_hook(judge, agent, pre_guards=pre, get_client=get_client)
+    shared_prompt = hook_installed and callable(request_tool_approval)
+
     def approval_cb(host_callback, command: str, description: str = "", **kwargs: Any) -> str:
-        event = make_event(tool_name="bash", command=command, description=description)
-        blocking, _ = run_pre_tool_guards(event)
-        if blocking is not None:
-            _record_decision(agent, "deny", source=blocking["source"],
-                             reason=blocking.get("reason"), evidence=blocking.get("evidence", blocking))
-            return "deny"
+        if not shared_prompt:
+            # Compatibility with hosts that only expose a command approval callback.
+            event = make_event(tool_name="bash", command=command, description=description)
+            blocking, _ = run_pre_tool_guards(event)
+            if blocking is not None:
+                _record_decision(agent, "deny", source=blocking["source"],
+                                 reason=blocking.get("reason"), evidence=blocking.get("evidence", blocking))
+                return "deny"
 
         # Build the Judge's forwarded-context payload.
         recent = _recent_messages(agent)
         forwarded_messages = [
             *(recent if isinstance(recent, list) else []),
-            {"role": "tool", "toolName": "bash"},
+            {"role": "tool", "toolName": "approval" if shared_prompt else "bash"},
         ]
         result = judge.evaluate({
             "mode": "local",
@@ -172,12 +183,6 @@ def install(
     computer_approval = computer_use_tool._approval_callback
     if computer_approval is not None:
         computer_use_tool.set_approval_callback(wrap_approval(computer_approval))
-
-    # NEW: register a Hermes `pre_tool_call` plugin hook.  This is the
-    # documented Hermes API for blocking tool execution from outside the
-    # built-in approval path — fires for every tool call (not just regex-
-    # flagged ones), and Hermes honours the returned block message.
-    _register_pre_tool_call_hook(judge, agent, pre_guards=pre, get_client=get_client)
 
     # 2) Observation + proactive-guard hooks on the agent instance.
     _register_observers(judge, agent, pre_guards=pre, post_guards=post)
@@ -337,7 +342,7 @@ def _register_pre_tool_call_hook(judge, agent, *, pre_guards, get_client=None):
     try:
         from hermes_cli.plugins import _ensure_plugins_discovered
     except ImportError:  # pragma: no cover
-        return
+        return False
     manager = _ensure_plugins_discovered()
 
     # Hermes owns a process-global hook registry. Capture only this agent's
@@ -432,6 +437,7 @@ def _register_pre_tool_call_hook(judge, agent, *, pre_guards, get_client=None):
         )
 
         _SessionToolHook.register(manager._hooks.setdefault("pre_tool_call", []), agent, synchronized)
+    return True
 
 
 class _ToolObserver:

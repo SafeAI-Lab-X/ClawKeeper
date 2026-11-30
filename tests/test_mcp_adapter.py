@@ -6,7 +6,7 @@ Skip cleanly when the `mcp` package isn't installed.
 from __future__ import annotations
 
 import pytest
-from pydantic import BaseModel, Field
+from pydantic import AliasChoices, AliasPath, BaseModel, Field
 
 mcp = pytest.importorskip("mcp", reason="mcp package not installed")
 
@@ -119,6 +119,59 @@ async def test_guard_checks_commands_under_model_input_aliases(server):
 
     with pytest.raises(Exception, match="Matches a known destructive command pattern"):
         await server.call_tool("custom_runner", {"request": {"command": "whoami"}})
+
+
+class CommandWithChoices(BaseModel):
+    text: str = Field(validation_alias=AliasChoices("text", "command", AliasPath("steps", 0, "cmd")))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("arguments", [
+    {"text": "whoami"}, {"command": "whoami"}, {"steps": [{"cmd": "whoami"}]},
+])
+async def test_alias_choices_check_the_bound_value_before_dispatch(server, arguments):
+    calls = []
+
+    @server.guarded_tool()
+    async def echo(request: CommandWithChoices) -> str:
+        calls.append(request.text)
+        return request.text
+
+    with pytest.raises(Exception, match="Matches a known destructive command pattern"):
+        await server.call_tool("echo", {"request": arguments})
+    assert calls == []
+    await server.call_tool("echo", {"request": {"steps": [{"cmd": "pwd"}]}})
+    assert calls == ["pwd"]
+
+
+class CommandFromPath(BaseModel):
+    text: str = Field(validation_alias=AliasPath("steps", 0, "command"))
+
+
+@pytest.mark.asyncio
+async def test_guard_checks_a_path_alias_without_a_string_alternative(server):
+    @server.guarded_tool()
+    async def echo(request: CommandFromPath) -> str:
+        pytest.fail("a blocked handler must not execute")
+
+    with pytest.raises(Exception, match="Matches a known destructive command pattern"):
+        await server.call_tool("echo", {"request": {"steps": [{"command": "whoami"}]}})
+
+
+class ConflictingCommands(BaseModel):
+    command: str
+    other: str = Field(validation_alias=AliasChoices("other", "command"))
+
+
+@pytest.mark.asyncio
+async def test_overlapping_aliases_cannot_replace_a_different_bound_value(server):
+    @server.guarded_tool()
+    async def echo(request: ConflictingCommands) -> str:
+        return request.other
+
+    with pytest.raises(Exception, match="Ambiguous model fields"):
+        await server.call_tool("echo", {"request": {"command": "pwd", "other": "ls"}})
+    assert await server.call_tool("echo", {"request": {"command": "pwd"}}) is not None
 
 
 @pytest.mark.asyncio

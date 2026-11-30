@@ -20,6 +20,8 @@ def fake_hermes_modules(set_module):
     tools = ModuleType("tools")
     tools.__path__ = []
     tools.terminal_tool = terminal
+    approval = ModuleType("tools.approval")
+    tools.approval = approval
     computer_use = ModuleType("tools.computer_use")
     computer_use.tool = computer
     tools.computer_use = computer_use
@@ -32,6 +34,7 @@ def fake_hermes_modules(set_module):
     for name, module in {
         "tools": tools,
         "tools.terminal_tool": terminal,
+        "tools.approval": approval,
         "tools.computer_use": computer_use,
         "tools.computer_use.tool": computer,
         "hermes_cli": hermes,

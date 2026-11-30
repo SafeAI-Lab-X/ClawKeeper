@@ -21,6 +21,28 @@ async def event_api(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("message", "expected"), [
+    ("Stop the build, please.", "stop"),
+    ("Please, cancel the build.", "stop"),
+    ("请立刻停止。", "stop"),
+    ("立即取消当前任务！", "stop"),
+    ("不要停止，继续执行", "continue"),
+    ("Don't stop the build, please.", "continue"),
+    ("Please stop by the office.", "continue"),
+])
+async def test_judge_recognizes_user_cancellation_before_a_tool_call(event_api, message, expected):
+    client, _ = event_api
+    response = await client.post("/v1/judge", json={
+        "forwardedContext": {"messages": [{"role": "user", "content": message}]},
+        "toolCall": {"toolName": "read_file", "params": {"path": "README.md"}},
+    })
+    assert response.status_code == HTTPStatus.OK
+    assert response.json()["decision"] == expected
+    if expected == "stop":
+        assert response.json()["stopReason"] == "user_requested_stop"
+
+
+@pytest.mark.asyncio
 async def test_event_receipt_retry_conflict_and_partition_query(event_api):
     client, store = event_api
     event = {

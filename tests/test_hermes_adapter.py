@@ -109,11 +109,9 @@ def test_approval_callback_maps_deny_outcomes():
     assert _HERMES_RETURN_FOR_OUTCOME[Outcome.ASK][Scope.ONCE.value] == "deny"
 
 
-def test_approval_callback_runs_guards_before_native_approval():
-    """Wire the callback, invoke it as Hermes' terminal_tool would,
-    confirm the Judge's Decision flows through to the right return string.
-    """
+def test_shell_guard_blocks_before_native_approval():
     import tools.terminal_tool as terminal_tool
+    from hermes_cli.plugins import invoke_hook
 
     def host_approval(*_args):
         pytest.fail("a blocked call must not reach native approval")
@@ -121,7 +119,9 @@ def test_approval_callback_runs_guards_before_native_approval():
     terminal_tool.set_approval_callback(host_approval)
     try:
         install(Judge(), StubAgent())
-        assert terminal_tool._get_approval_callback()("whoami", "look up current user") == "deny"
+        decisions = invoke_hook("pre_tool_call", session_id="test-session",
+                                tool_name="terminal", args={"command": "whoami"})
+        assert any(d and d.get("action") == "block" for d in decisions)
     finally:
         terminal_tool.set_approval_callback(None)
 
@@ -138,6 +138,34 @@ def test_approval_callback_preserves_native_decision():
         assert terminal_tool._get_approval_callback()("ls /tmp", "list temp") == "deny"
     finally:
         terminal_tool.set_approval_callback(None)
+
+
+def test_plugin_can_request_human_approval_for_a_read(monkeypatch, tmp_path):
+    from hermes_cli import plugins
+    from tools import approval, terminal_tool
+
+    if not hasattr(approval, "request_tool_approval"):
+        pytest.skip("this Hermes version only supports command approvals")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_INTERACTIVE", "1")
+    manager = plugins._ensure_plugins_discovered()
+    monkeypatch.setattr(manager, "_hooks", {"pre_tool_call": [
+        lambda **kwargs: {"action": "approve", "message": "Confirm this read"},
+    ]})
+    prompts = []
+
+    def host_approval(command, description, **kwargs):
+        prompts.append((command, description))
+        return "once"
+
+    previous = terminal_tool._get_approval_callback()
+    terminal_tool.set_approval_callback(host_approval)
+    try:
+        install(Judge(), StubAgent())
+        assert plugins.resolve_pre_tool_block("read_file", {"path": "README.md"}, session_id="test-session") is None
+        assert prompts == [("<read_file> (plugin approval rule)", "Confirm this read")]
+    finally:
+        terminal_tool.set_approval_callback(previous)
 
 
 def test_observation_emits_event_to_profiler_when_present():

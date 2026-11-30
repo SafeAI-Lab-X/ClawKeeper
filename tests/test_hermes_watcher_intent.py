@@ -20,6 +20,33 @@ from tests.watcher_process import fake_hermes_modules
 pytestmark = pytest.mark.usefixtures("isolated_learning")
 
 
+@pytest.mark.parametrize("choice", ["once", "deny"])
+def test_hermes_shared_prompt_preserves_the_host_decision(monkeypatch, choice):
+    terminal, computer, manager = fake_hermes_modules(
+        lambda name, module: monkeypatch.setitem(sys.modules, name, module)
+    )
+    monkeypatch.setattr(sys.modules["tools.approval"], "request_tool_approval", Mock(), raising=False)
+    host = Mock(return_value=choice)
+    terminal.set_approval_callback(host)
+    computer.set_approval_callback(host)
+    agent = SimpleNamespace(session_id="test", tool_start_callback=None, tool_complete_callback=None)
+    install(Judge(), agent)
+    hook, = manager._hooks["pre_tool_call"]
+
+    assert hook(tool_name="terminal", args={"command": "whoami"})["action"] == "block"
+    host.assert_not_called()
+    assert hook(tool_name="read_file", args={"path": "README.md"}) is None
+    for callback in (terminal.callback, computer._approval_callback):
+        label = "<read_file> (plugin approval rule)"
+        assert callback(label, "Confirm this read", allow_permanent=False) == choice
+        host.assert_called_once_with(label, "Confirm this read", allow_permanent=False)
+        host.reset_mock()
+
+    agent.conversation_history = [{"role": "user", "content": "Stop the build, please."}]
+    assert terminal.callback(label, "Confirm this read") == "deny"
+    host.assert_not_called()
+
+
 @pytest.mark.parametrize("name", ["terminal", "read_file", "custom_runner"])
 def test_hermes_pre_hook_enforces_guards_with_actual_params(monkeypatch, name):
     _, _, manager = fake_hermes_modules(

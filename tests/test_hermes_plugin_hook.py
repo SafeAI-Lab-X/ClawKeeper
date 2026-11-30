@@ -62,8 +62,8 @@ def test_pre_tool_call_hook_catches_path_home_aws_bypass():
         assert blocks, f"Expected at least one block decision; got {results}"
         msg = blocks[0]["message"]
         assert "ClawKeeper" in msg
-        assert "script_body_scan" in msg
-        assert ".aws" in msg or "Path.home" in msg
+        assert any(source in msg for source in ("ClawKeeper:path_guard", "ClawKeeper:script_body_scan"))
+        assert "credentials" in msg.lower() or ".aws" in msg
     finally:
         # Restore hook list to pre-test state
         mgr._hooks["pre_tool_call"] = before

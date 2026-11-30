@@ -27,11 +27,11 @@ DEFAULT_POLICY: dict[str, Any] = {
 
 RISK_ORDER: dict[str, int] = {"low": 1, "medium": 2, "high": 3, "critical": 4}
 
-# Word boundaries (\b) are intentionally omitted so CJK phrases still match
-# alongside English keywords.
 _USER_STOP_RE = re.compile(
-    r"^(?:(?:please\s+)?(?:stop|cancel|abort)\b(?!\s+(?:by|at)\b)[^,;.!?\n]*"
-    r"|(?:请\s*)?(?:停止|取消|终止)(?:执行|运行|任务|构建|当前任务)?|不要继续(?:了)?|算了)"
+    r"(?:(?:please[,\s]+)?(?:stop|cancel|abort)\b(?!\s+(?:by|at)\b)[^,;.!?\n]*"
+    r"(?:,\s*please)?"
+    r"|(?:请\s*)?(?:(?:立刻|立即|马上)\s*)?(?:停止|取消|终止)"
+    r"(?:执行|运行|任务|构建|当前任务)?|不要继续(?:了)?|算了)"
     r"[。\uFF01\uFF1F.!?\s]*$",
     re.IGNORECASE,
 )

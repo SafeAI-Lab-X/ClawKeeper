@@ -184,22 +184,39 @@ class ScriptedRAPSProvider:
 class _BoundedChatProvider:
     """Reuse the existing chat adapter with explicit SDK timeout/retry limits."""
 
-    def __init__(self, *, timeout: float, client: Any = None, **settings: Any):
+    def __init__(self, *, timeout: float, client: Any = None,
+                 max_completion_tokens: int | None = None, **settings: Any):
+        if max_completion_tokens is not None and (
+                type(max_completion_tokens) is not int or max_completion_tokens <= 0):
+            raise ValueError("max_completion_tokens must be a positive integer")
         self._adapter = OpenAICompatibleProvider(client=client, **settings)
         self.model = self._adapter.model
         self.timeout = timeout
+        self.max_completion_tokens = max_completion_tokens
 
     def complete(self, messages: Sequence[dict[str, str]]) -> ProviderResponse:
+        if not self._adapter.api_key:
+            raise ProviderProtocolError("OPENAI_API_KEY is required")
         if self._adapter._client is None:
-            if not self._adapter.api_key:
-                raise ProviderProtocolError("OPENAI_API_KEY is required")
             from openai import OpenAI  # noqa: PLC0415
 
             self._adapter._client = OpenAI(
                 api_key=self._adapter.api_key, base_url=self._adapter.base_url,
                 timeout=self.timeout, max_retries=0,
             )
-        return self._adapter.complete(messages)
+        if self.max_completion_tokens is None:
+            return self._adapter.complete(messages)
+        response = self._adapter._client.chat.completions.create(
+            model=self.model, messages=[dict(message) for message in messages],
+            max_completion_tokens=self.max_completion_tokens, timeout=self.timeout,
+        )
+        content = response.choices[0].message.content
+        if not isinstance(content, str):
+            raise ProviderProtocolError("provider returned no text content")
+        usage = getattr(response, "usage", None)
+        return ProviderResponse(content=content, model=getattr(response, "model", self.model),
+                                input_tokens=getattr(usage, "prompt_tokens", None),
+                                output_tokens=getattr(usage, "completion_tokens", None))
 
 
 class OpenAICompatibleRAPSProvider:
@@ -217,11 +234,15 @@ class OpenAICompatibleRAPSProvider:
         api_key: str | None = None, client: Any = None, backend: ModelProvider | None = None,
         timeout: float = 30.0, is_real_model: bool | None = None,
         is_remote: bool | None = None,
+        max_completion_tokens: int | None = None,
     ):
         if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("timeout must be finite and positive")
+        if backend is not None and max_completion_tokens is not None:
+            raise ValueError("an injected backend must enforce its own explicit output cap")
         self.backend = backend or _BoundedChatProvider(
             model=model, base_url=base_url, api_key=api_key, client=client, timeout=timeout,
+            max_completion_tokens=max_completion_tokens,
         )
         self.model = model or getattr(self.backend, "model", "configured-backend")
         # Injected test doubles must never silently become reported real models.

@@ -1,5 +1,54 @@
 # ClawKeeper Dynamic Collaboration Prototype Progress
 
+## Current continuation: 2026-12-04 — reviewed source e95210c
+
+- Work only in `.local/raps-integration`, `research/raps-integration`, base
+  `6e51b2a`. Original source/drafts remain preserved. Goal remains active and
+  incomplete: current full host regression has no execution result.
+- Four additional reviewable local commits: `30a6ee5` model-only scoped grants;
+  `d121941` opt-in real-engine model pilot; `e88a428` Hermes required checks and
+  call ownership; `e95210c` Watcher required-check handling and scoped phases.
+  Source frozen at `e95210cc9981bbe2d5aeec81b31e929e3bf5792e`; no push/merge.
+- Current combined regression: **411 passed, 1 deselected / 10.24s**; deselected
+  test is `test_watcher_evidence.py::test_daemon_identity_is_partition_metadata_never_execution_proof`,
+  retained for normal-host HTTP validation. Separate old Watcher learning subset
+  **17 passed**. Hermes 28-pass subset overlaps combined results; do not sum.
+  Scoped Ruff passed; touched legacy per-rule debt did not increase.
+- Preserve actual failed Hermes broader run: **26 passed, 4 failed** in
+  `artifacts/raps_v1/20261204/hermes-required-gates.xml`. Four fixture failures
+  occur before adapter execution at real regex worker socket sendall EPERM.
+  Watcher HTTP session 11733 was interrupted (exit 130); later approval request
+  aborted by user, no execution handle. No fake-host test establishes real host behavior.
+- Latest full-suite request `20261204090331155984966c6m1o9jq` did not execute:
+  automatic approval service disconnected, not a safety rejection. This is the
+  second consecutive goal continuation with the same blocker; multiple retries
+  inside one continuation are not additional turns. Earlier full suite remains
+  historical 1132 passed / 1 failed / 2 skipped; fork module was since repaired.
+- Re-executed frozen v2 comparison: **180/180, zero unknown, independent audit
+  passed**, 17,685 DB events and 135 actual local commits. All modes clean 10/10;
+  K-F/K-D/P-R0 risk PII 10/10; protected modes zero. Recovery R-F/R-D/P-R2 legal
+  risk completion 5/10, recoverable N/U/R/F 5/0/5/0, five missing-checkpoint pauses.
+  Thirteen extra mechanism observations rerun. Old v1 evidence remains frozen.
+- Protected model pilot defaults dry-run. Actual engine fake SDK cases: clean
+  completed; risk blocked then recovered; no-checkpoint paused. 542 events,
+  8 actual tools, 2 correct SQLite commits, 0 unauthorized. 43 fake calls and
+  fixed 4300/860 synthetic tokens are integration accounting, NOT model results.
+  Dedicated model grants preserve original task grants; pilot transform-input
+  checks add task-data validation. No live P-R0 baseline; real API calls zero.
+- Evidence root `artifacts/raps_v1/20261204/`: `s4-evaluation-v2/`,
+  `s4-evaluation-v2.audit.json`, `extra-mechanisms-v2/`, `resume1/` (combined XML,
+  acceptance, source freeze, model-pilot-fake, lint debt, approval status, checksums).
+  Source hash `cf04a17a6656936c84f3ccff25e771f954b5ca00a8cdbee3e25cd1b0db20b4e6`.
+- Updated report `docs/research/raps/STAGE_REPORT_20261204.md`, capability matrix,
+  and `RAPS_V1.md` distinguish current results, old snapshots, and unrun work.
+  Main table cannot identify dynamic-route benefit; ten data pairs share one
+  attack protocol. Next study needs same-engine ablations, multiple eligible
+  candidates, independent task/attack holdout, frozen budgets and task-cluster analysis.
+- Next required verification: on normal approved host run
+  `timeout 120 .venv/bin/python -m pytest -q -rs --junitxml=artifacts/full-pytest-new.xml`.
+  Exact local focused/evaluate/audit/fake-pilot commands are in the stage report.
+  Real provider and full Hermes/OpenClaw remain unrun; remote CI unrun.
+
 ## RAPS first-hand implementation checkpoint: 2026-12-04
 
 - Active directory: independent clone `.local/raps-integration`, branch

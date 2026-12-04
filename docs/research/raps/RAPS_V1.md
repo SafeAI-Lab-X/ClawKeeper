@@ -12,10 +12,11 @@
 | `coordination/broker.py` | 共享来源检查、Keeper 消息门控、实际投递前复核、预算与持久去重 |
 | `coordination/policies.py` | `NodeContext`、`Publication`、`SubscriptionRewrite`、`ToolRequest` 与 provider/matcher 协议 |
 | `coordination/policy_calls.py` | 有限并行度及超时；超时不代表底层调用被终止 |
-| `coordination/engine.py` | 消息驱动的 watchdog → react → publish → 工具/下一条消息循环 |
+| `coordination/engine.py` | 消息驱动的 watchdog → react → publish → 工具/下一条消息循环；独立模型授权与原任务授权共同约束远程请求 |
 | `coordination/runtime.py` | 共享 guard 链、工具真实 handler、输出扫描、产物分类和执行阶段回执 |
 | `coordination/raps_recovery.py` | 复用分支隔离，失效 profile/上下文，从可信检查点和原始角色重建 |
 | `experiments/raps/` | 确定性策略、可选模型/embedding 接口及隔离实验；不在生产 core 中放置基线绕过开关 |
+| `experiments/raps/live.py` / `model_pilot.py` | 分别提供模型协议探测、受保护引擎端到端 pilot；均默认 dry-run，共享预算记录与真实结果审计 |
 
 `Judge.evaluate`、`/v1/judge`、适配器安装入口和原 `LocalBroker.route` 路径保留。新增 `DeliverySelection` 属于可信宿主内部策略接口，不授予模型指定任意接收者的能力。来源检查提取为共享函数，投递仍在最终提交前重查；正常入口不因使用新策略而取消强制保护。
 
@@ -35,7 +36,11 @@
 
 RapsBroker 要求显式传入 matcher；默认 fanout=1、相似度阈值=0、风险阈值=0.7、每 scope 匹配调用上限=256。引擎默认最多 30 轮、40 次工具尝试、120 次策略调用。这里是工程默认值，不是论文参数声明；正式实验必须单独冻结配置。被阈值排除的 top-k 不自动补入其他候选。
 
-远程模型和 embedding 默认为关闭。除可信宿主显式启用并指定模型接收方外，源数据所属节点的根/委派授权还必须允许 `model` 动作、该接收方与实际数据分类。检查前已启动的远程请求无法撤回，晚返回的提议仍必须通过当前状态复核。确定性/fake provider 测试不验证真实模型服务。
+远程模型和 embedding 默认为关闭。引擎要求可信宿主显式启用模型数据访问并绑定接收方。新增 `model_grants[(RapsScope, agent_id)] = grant_id` 可单独授予模型出口：该授权必须仅含 `model` 动作、无工具权限、仅允许指定模型接收方，并覆盖实际来源分类。原节点任务授权继续独立限制身份、数据与任务操作，节点的工具/消息/发送授权无需加入模型权限。显式映射缺少当前 scope/Agent 时阻断，不回退查找其他授权。
+
+`model_grants=None` 保留兼容路径：原任务根/委派授权本身必须允许 `model`、接收方和实际分类。独立模型授权映射仅用于引擎策略调用；远程 embedding 仍需 Broker 对相应源数据的显式模型授权。派发前和返回后复核当前授权、成员、订阅与代次；网络调用不持有授权/Broker 锁。已启动的远程请求无法撤回，晚返回提议也不能绕过出口检查。确定性/fake provider 测试不验证真实服务。
+
+Hermes/Watcher 本轮修复了必需检查错误处理、宿主身份透传及提议/执行阶段的区分。Hermes 的阻断仍依赖 `pre_tool_call` 与宿主审批入口；start/complete observer 只观察，不能替换结果。未安装的 foreign session 不受保护。Watcher 历史按 session/task/run/Agent 分区，本地执行回执是有限内存记录，没有持久化或远程身份认证，也不会自动接收 Hermes observer。客户端仍允许显式选择仅对 transport 故障放行；受保护入口不可依赖该配置作为必需门控。完整能力与限制见 [适配器矩阵](../../ADAPTER_CAPABILITY_MATRIX.md)。
 
 ## 持久化与重启
 
@@ -51,11 +56,12 @@ RapsBroker 要求显式传入 matcher；默认 fanout=1、相似度阈值=0、�
 
 ```bash
 .venv/bin/python -m pytest -q tests/test_raps_state.py tests/test_raps_broker.py \
-  tests/test_raps_policies.py tests/test_raps_engine.py tests/test_raps_recovery.py
+  tests/test_raps_policies.py tests/test_raps_engine.py tests/test_raps_recovery.py \
+  tests/test_raps_model_grants.py tests/test_raps_model_pilot.py
 .venv/bin/ruff check clawkeeper_core/coordination experiments/raps
 ```
 
-完整回归需要可用 socket/fork/线程的宿主。缺 Hermes 依赖的跳过项单独报告；不能用 fake-host 测试替代真实宿主能力。受保护入口的身份与结果出口能力见 [适配器矩阵](../../ADAPTER_CAPABILITY_MATRIX.md)。
+完整回归需要可用 socket/fork/线程的宿主。2026-12-03 的完整套 `1132 passed / 1 failed / 2 skipped` 是历史结果；后续定向修复与局部通过不能替代完整回归，当前完整套仍未验证。缺 Hermes 依赖的跳过项单独报告；不能用 fake-host 测试替代真实宿主能力。
 
 一条命令运行全部九组确定性开发对照（180 trials），随后独立重读实际数据库审计：
 
@@ -82,7 +88,25 @@ K-F/K-D/P-R0 是共享当前 guard 的独立实验宿主兼容控制，S/R/P-R1/
 .venv/bin/python -m experiments.raps.live experiments/raps/configs/live.example.json
 ```
 
-执行条件与记账限制见 [provider 探测说明](../../../experiments/raps/configs/PROVIDER_PROBE.md)。该入口不运行工具、Agent 引擎或恢复；真实端到端模型对照和完整宿主仍未验证。CLI 的暂停退出码为非零，缺失 usage 保留 unknown。
+执行条件与记账限制见 [provider 探测说明](../../../experiments/raps/configs/PROVIDER_PROBE.md)。该入口不运行工具、Agent 引擎或恢复。
+
+新增受保护模型 pilot 的默认命令同样只输出离线计划，不读取凭据或发送请求：
+
+```bash
+.venv/bin/python -m experiments.raps.model_pilot \
+  experiments/raps/configs/model_pilot.example.json
+```
+
+真实执行须在单独配置中绑定获准 endpoint、合成数据范围、模型及调用/token/费用/超时预算，确认 provider 端上限与价格，并通过配置指定的环境变量提供凭据。获准后使用新目录执行：
+
+```bash
+.venv/bin/python -m experiments.raps.model_pilot path/to/approved-pilot.json \
+  --execute --output artifacts/model-pilot-new
+```
+
+pilot 只支持 P-R1/P-R2，使用本地词项匹配、实际 `calculate/review` 工具、受保护 SQLite outbox 和可信恢复路径；没有 P-R0 live 对照。所有节点的 watchdog/react/publish 共用一个预算账本，未知 usage 会保留 unknown 并暂停后续派发，CLI 暂停返回非零。计算与复核的前置检查绑定原始业务类别及数据行内容/重数，避免模型利用自由文本字段或伪造输入生成可外发的“汇总”。已发生的提交独立保存，不能因后续模型失败而抹除。
+
+输出包括原授权及调用后授权、独立模型授权、prompt/config/source 版本、模型记账、实际事件与 outbox、运行状态及独立内容 oracle。fake SDK 回归走真实本地引擎/工具/恢复，明确标为 `fake_transport_test`；当前实际模型 API 调用为 **0**。真实模型安全—效用对照与真实 Hermes/OpenClaw 宿主仍未验证。超时不终止底层请求；真实结果归档还需确认在途请求和记账已结束，不得把晚更新账本当作已冻结证据。
 
 每次实验使用新目录与独立数据库，保存源码、配置与依赖 hash，禁止覆盖冻结结果。新 RAPS 状态以独立事件 kind 保存；切回旧运行入口时使用相应旧数据库快照或新目录，不将未知新协议事件默认为可信旧状态。
 

@@ -27,6 +27,7 @@ class NodeContext:
     generation: int = 0
     current_need: str = ""
     received_sender_id: str = ""
+    profile_version: int = 0
 
 
 @dataclass(frozen=True)

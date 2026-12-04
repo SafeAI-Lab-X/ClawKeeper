@@ -1,0 +1,101 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  python-and-shim:
+    name: Python tests and OpenClaw shim
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install project and development dependencies
+        run: python -m pip install -e ".[dev,mcp]"
+
+      - name: Lint coordination, evaluator, provider, and focused tests
+        run: >-
+          python -m ruff check
+          clawkeeper_core/coordination
+          clawkeeper_core/event_store.py
+          examples/safe_collaboration
+          tests/test_coordination.py
+          tests/test_event_store.py
+          tests/test_mcp_contract.py
+          tests/test_safe_collaboration_evaluation.py
+          tests/test_safe_collaboration_provider.py
+          tests/test_trusted_restore.py
+          tests/test_runtime_integration.py
+          tests/test_typed_judge.py
+          tests/test_broker_restart_integrity.py
+          tests/test_evaluation_artifact_integrity.py
+          tests/test_evaluation_journal.py
+
+      - name: Run Python tests
+        run: python -m pytest -q
+
+      - name: Run deterministic collaboration and audit actual outbox
+        run: |
+          python -m examples.safe_collaboration.evaluate --pairs 10 --stability-repeats 0 --output artifacts/ci-collaboration
+          python -m examples.safe_collaboration.audit_artifacts artifacts/ci-collaboration
+
+      - name: Preserve completed or partial evaluation evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: collaboration-evidence
+          path: artifacts/ci-collaboration
+          if-no-files-found: ignore
+
+      - name: Run OpenClaw shim HTTP round-trip tests
+        env:
+          CK_EVENT_DB: ${{ runner.temp }}/clawkeeper-ci-events.sqlite3
+        run: |
+          set -euo pipefail
+          server_log="${RUNNER_TEMP}/clawkeeper-server.log"
+          clawkeeper-server >"${server_log}" 2>&1 &
+          server_pid=$!
+          cleanup() {
+            kill "${server_pid}" 2>/dev/null || true
+            wait "${server_pid}" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+
+          ready=false
+          for _ in $(seq 1 50); do
+            if curl --fail --silent http://127.0.0.1:7474/v1/health >/dev/null; then
+              ready=true
+              break
+            fi
+            if ! kill -0 "${server_pid}" 2>/dev/null; then
+              cat "${server_log}"
+              exit 1
+            fi
+            sleep 0.2
+          done
+          if [ "${ready}" != true ]; then
+            cat "${server_log}"
+            exit 1
+          fi
+
+          npm test --prefix adapters_js/openclaw

@@ -28,3 +28,10 @@ uv.lock
 
 # Local HTTP telemetry database
 /.clawkeeper/
+
+# Local research evidence and scratch checkouts
+artifacts/
+.local/
+
+# User-supplied paper; hash and citation are recorded in research docs
+/2602.08009v1.pdf

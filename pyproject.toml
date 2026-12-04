@@ -37,7 +37,7 @@ dependencies = [
 
 [project.optional-dependencies]
 litellm = ["litellm>=1.50"]
-mcp = ["mcp>=1.0"]
+mcp = ["mcp>=1.10"]
 adversarial = ["smolagents>=1.0", "datasets>=2.18"]
 dev = [
     "pytest>=8.0",
@@ -60,7 +60,8 @@ target-version = "py311"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "PL", "RUF"]
-ignore = ["E501", "PLR0913"]
+# Keep the existing argument-count exemption for Ruff's positional variant too.
+ignore = ["E501", "PLR0913", "PLR0917"]
 
 [tool.mypy]
 python_version = "3.11"

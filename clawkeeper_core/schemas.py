@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
+import json
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
-
 
 # ── Primitives ──────────────────────────────────────────────────────────────
 
@@ -95,6 +95,27 @@ class Decision(BaseModel):
     signals: list[Signal] = Field(default_factory=list)
     schema_version: int = 1
 
+    @classmethod
+    def from_legacy(cls, value: dict[str, Any]) -> Decision:
+        """Convert the public Judge result, rejecting unknown decisions."""
+        if not isinstance(value, dict):
+            raise TypeError("legacy decision must be a dictionary")
+        outcomes = {"continue": Outcome.ALLOW, "allow": Outcome.ALLOW,
+                    "ask_user": Outcome.ASK, "ask": Outcome.ASK,
+                    "stop": Outcome.DENY, "deny": Outcome.DENY}
+        name = value.get("decision")
+        if not isinstance(name, str) or name not in outcomes:
+            raise ValueError("legacy decision has an unknown decision value")
+        risk = value.get("riskLevel", "low")
+        if not isinstance(risk, str) or risk not in {item.value for item in Risk}:
+            risk = "medium"
+        evidence = value.get("evidence", [])
+        if not isinstance(evidence, dict):
+            evidence = {"items": evidence if isinstance(evidence, list) else []}
+        return cls(outcome=outcomes[name], risk=Risk(risk),
+                   reason=str(value.get("summary") or value.get("stopReason") or ""),
+                   evidence=evidence)
+
 
 # ── Policy ─────────────────────────────────────────────────────────────────
 
@@ -132,3 +153,25 @@ class AgentEvent(BaseModel):
     session_id: str | None = None
     kind: Literal["tool_start", "tool_complete", "llm_input", "llm_output", "message", "decision"]
     payload: dict[str, Any] = Field(default_factory=dict)
+
+
+def judge_context_to_legacy(context: JudgeContext) -> dict[str, Any]:
+    """Adapt typed context without claiming to execute the tool guard chain.
+
+    Explicit host-bound identity takes precedence over arbitrary metadata.
+    The caller remains responsible for obtaining these fields from its host.
+    """
+    messages = []
+    for message in context.messages:
+        item = message.model_dump(exclude_none=True)
+        if "tool_name" in item:
+            item["toolName"] = item.pop("tool_name")
+        messages.append(item)
+    messages.append({"role": "tool", "toolName": context.tool_name,
+                     "raw": json.dumps(context.tool_args, ensure_ascii=False)})
+    metadata = dict(context.metadata)
+    for key, value in (("sessionKey", context.session_id), ("agentId", context.agent_id),
+                       ("workspace", str(context.workspace) if context.workspace else None)):
+        if value is not None:
+            metadata[key] = value
+    return {"mode": "local", "forwardedContext": {"messages": messages, "metadata": metadata}}

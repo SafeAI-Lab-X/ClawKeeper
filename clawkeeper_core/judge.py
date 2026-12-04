@@ -15,6 +15,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from clawkeeper_core.schemas import Decision, JudgeContext, judge_context_to_legacy
+
 # ── Policy & rank constants ────────────────────────────────────────────────
 
 
@@ -306,9 +308,15 @@ class Judge:
         self.policy = policy
 
     def evaluate(self, input: Any = None) -> dict[str, Any]:
+        if isinstance(input, JudgeContext):
+            input = judge_context_to_legacy(input)
         if isinstance(input, dict) and self.policy is not None and "policy" not in input:
             input = {**input, "policy": self.policy}
         return judge_forwarded_context(input)
+
+    def evaluate_typed(self, input: JudgeContext | dict[str, Any]) -> Decision:
+        """Typed compatibility entry point; evaluate keeps its dictionary API."""
+        return Decision.from_legacy(self.evaluate(input))
 
     async def evaluate_async(self, input: Any = None) -> dict[str, Any]:
         return self.evaluate(input)

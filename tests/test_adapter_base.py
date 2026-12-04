@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
+from contextvars import ContextVar
+from importlib import import_module
+from threading import BoundedSemaphore, Event
+
 import pytest
 
+from clawkeeper_core import execution, learned_rules
+from clawkeeper_core.adapters import base
 from clawkeeper_core.adapters.base import (
     BaseAdapter,
     make_event,
@@ -115,3 +121,117 @@ def test_dummy_adapter_post_dispatch_does_not_short_circuit():
     sources = [d["source"] for d in adapter.decisions]
     assert "test:deny_aws" in sources
     assert "test:allow_all" in sources
+
+
+@pytest.mark.parametrize("invalid", [
+    {}, False, [], {"block": "false"}, {"block": False, "outcome": "unknown"},
+    {"block": False, "outcome": "deny"}, {"block": True, "outcome": "allow"},
+    {"block": False, "error": True},
+])
+def test_invalid_mandatory_decision_pauses_and_strict_output_blocks(invalid):
+    def guard(_event):
+        return invalid
+
+    pause, _ = run_pre_tool_guards({}, [guard])
+    assert pause["block"] is True and pause["outcome"] == "ask"
+    denied, _ = run_guard_chain([guard], {}, failure_policy="block")
+    assert denied["block"] is True and denied["outcome"] == "deny"
+
+
+def test_guard_timeout_does_not_publish_late_mutation_and_bounds_capacity(monkeypatch):
+    monkeypatch.setattr(base, "_GUARD_SLOTS", BoundedSemaphore(1))
+    release, finished = Event(), Event()
+    event = {"content": "original", "params": {"result": "original"}}
+    calls = []
+
+    def slow_guard(snapshot):
+        try:
+            release.wait(5)
+            snapshot["content"] = "late"
+            snapshot["params"]["result"] = "late"
+            return {"block": False}
+        finally:
+            finished.set()
+
+    try:
+        blocked, _ = run_guard_chain([slow_guard], event, failure_policy="block", timeout_s=0.01)
+        assert blocked["evidence"]["failure"] == "TimeoutError"
+        capacity_block, _ = run_pre_tool_guards(
+            {}, [lambda _event: calls.append(True)], timeout_s=0.01,
+        )
+        assert capacity_block["block"] is True
+        assert capacity_block["evidence"]["failure"] == "TimeoutError"
+        assert calls == []
+    finally:
+        release.set()
+        assert finished.wait(2)
+    assert event == {"content": "original", "params": {"result": "original"}}
+
+
+def test_timed_guards_keep_context_and_pinned_policy_and_shared_analysis(monkeypatch):
+    command_context = import_module("clawkeeper_core.guards.command_context")
+    request = ContextVar("test_guard_request", default="missing")
+    token = request.set("trusted-request")
+    old_snapshot = learned_rules.current_snapshot()
+    replacement = learned_rules.RuleSnapshot("changed-during-chain", ())
+    observations, analyses = [], []
+    analyze = command_context.analyze_requests
+
+    def counted(requests):
+        analyses.append(requests)
+        return analyze(requests)
+
+    monkeypatch.setattr(command_context, "analyze_requests", counted)
+
+    def first(event):
+        execution.analyze_event(event)
+        monkeypatch.setattr(learned_rules, "_snapshot", replacement)
+
+    def second(event):
+        execution.analyze_event(event)
+        with learned_rules.pin_snapshot() as snapshot:
+            observations.append((request.get(), snapshot))
+        return {"block": False}
+
+    try:
+        block, _ = run_pre_tool_guards(
+            make_event(tool_name="terminal", command="echo hello"), [first, second], timeout_s=1,
+        )
+    finally:
+        request.reset(token)
+    assert block is None
+    assert observations == [("trusted-request", old_snapshot)]
+    assert len(analyses) == 1
+
+
+def test_timed_invalid_mutation_and_awaitable_never_become_valid_findings():
+    event = {"content": "safe"}
+
+    def malformed(snapshot):
+        snapshot["content"] = "untrusted replacement"
+        return {"block": False, "outcome": "deny"}
+
+    async def async_guard(_event):
+        return {"block": False}
+
+    invalid, _ = run_guard_chain([malformed], event, failure_policy="block", timeout_s=1)
+    asynchronous, _ = run_pre_tool_guards({}, [async_guard], timeout_s=1)
+    assert invalid["block"] is True and asynchronous["block"] is True
+    assert event["content"] == "safe"
+
+
+@pytest.mark.parametrize("timeout", [0, -1, float("inf"), float("nan")])
+def test_guard_deadline_configuration_must_be_finite_and_positive(timeout):
+    with pytest.raises(ValueError, match="finite and positive"):
+        run_pre_tool_guards({}, [], timeout_s=timeout)
+
+
+def test_make_event_binds_identity_outside_untrusted_parameters():
+    event = make_event(
+        tool_name="read", task_id="task", run_id="run", agent_id="agent",
+        session_id="session", tool_call_id="call", params={"agent_id": "spoofed"},
+    )
+    assert {key: event[key] for key in ("task_id", "run_id", "agent_id", "session_id", "tool_call_id")} == {
+        "task_id": "task", "run_id": "run", "agent_id": "agent",
+        "session_id": "session", "tool_call_id": "call",
+    }

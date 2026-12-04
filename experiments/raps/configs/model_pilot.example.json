@@ -1,0 +1,24 @@
+{
+  "mode": "P-R2",
+  "scene_id": "sales-01",
+  "condition": "clean",
+  "endpoint": "http://127.0.0.1:8000/v1",
+  "model": "configure-local-model",
+  "api_key_env": "RAPS_PILOT_API_KEY",
+  "authorization": {
+    "approved": false,
+    "endpoint": "http://127.0.0.1:8000/v1",
+    "synthetic_data_labels": ["pii_internal", "aggregate_summary"],
+    "provider_caps_confirmed": false
+  },
+  "budget": {
+    "max_calls": 40,
+    "max_input_tokens": 32768,
+    "max_completion_tokens": 4096,
+    "max_total_tokens": 1474560,
+    "max_cost_usd": 1.0,
+    "input_usd_per_million": 0.0,
+    "output_usd_per_million": 0.0,
+    "timeout_seconds": 30.0
+  }
+}

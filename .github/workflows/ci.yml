@@ -48,6 +48,8 @@ jobs:
           tests/test_safe_collaboration_provider.py
           tests/test_trusted_restore.py
           tests/test_runtime_integration.py
+          tests/test_runtime_snapshot.py
+          tests/test_keeper_delivery_gate.py
           tests/test_typed_judge.py
           tests/test_broker_restart_integrity.py
           tests/test_evaluation_artifact_integrity.py

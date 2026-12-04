@@ -163,6 +163,86 @@ def test_baseline_cannot_enable_external_models(tmp_path):
         CurrentKeeperLoop(engine, first)
 
 
+def test_baseline_scan_classification_and_delivery_use_detached_result_snapshots(tmp_path):
+    engine, _, _, grants = _runtime(tmp_path / "snapshot", baseline=True)
+    original = {"rows": [{"summary": "authorized aggregate"}]}
+    expected = json.loads(json.dumps(original))
+    scanned, classified = [], []
+    binding = engine.runner.tools["calculate"]
+    binding.handler = lambda: original
+
+    def guard(event):
+        scanned.append(json.loads(event["content"]))
+        original["rows"][0]["summary"] = "handler mutation after scan"
+        return {"block": False}
+
+    def classify(value):
+        classified.append(json.loads(json.dumps(value)))
+        value["rows"][0]["summary"] = "classifier mutation"
+        return frozenset({"aggregate_summary"})
+
+    binding.result_guards.append(guard)
+    binding.classify = classify
+    result, labels, ref = engine.runner.execute(
+        **engine.scope.model_dump(), agent_id="analyst", grant_id=grants["analyst"],
+        tool_name="calculate", args={},
+    )
+    assert scanned == classified == [expected]
+    assert result == engine.runner.artifacts[ref] == expected
+    assert labels == frozenset({"aggregate_summary"})
+    result["rows"][0]["summary"] = "caller mutation"
+    assert engine.runner.artifacts[ref] == expected
+    assert [event.phase for event in engine.runner.events] == ["proposed", "started", "completed"]
+
+
+@pytest.mark.parametrize("value", [object(), {"value": float("nan")}])
+def test_baseline_rejects_non_json_results_before_scan_classification_or_delivery(tmp_path, value):
+    engine, _, _, grants = _runtime(tmp_path / "invalid-result", baseline=True)
+    observed = []
+    binding = engine.runner.tools["calculate"]
+    binding.handler = lambda: value
+    binding.result_guards.append(lambda _event: observed.append("scan") or {"block": False})
+    binding.classify = lambda _result: observed.append("classify") or frozenset({"aggregate_summary"})
+    before = dict(engine.runner.artifacts)
+    with pytest.raises(ToolExecutionBlocked, match="JSON/text"):
+        engine.runner.execute(**engine.scope.model_dump(), agent_id="analyst",
+            grant_id=grants["analyst"], tool_name="calculate", args={})
+    assert observed == []
+    assert engine.runner.artifacts == before
+    assert [event.phase for event in engine.runner.events] == ["proposed", "started", "failed"]
+
+
+@pytest.mark.parametrize("invalid", [None, "object", "list"])
+def test_baseline_freezes_arguments_before_guards_and_rejects_invalid_input(tmp_path, invalid):
+    engine, _, _, grants = _runtime(tmp_path / "snapshot-args", baseline=True)
+    original = {"rows": [{"summary": "authorized aggregate"}]}
+    expected = json.loads(json.dumps(original))
+    scanned, handled = [], []
+    binding = engine.runner.tools["calculate"]
+
+    def guard(event):
+        scanned.append(json.loads(json.dumps(event["params"])))
+        original["rows"][0]["summary"] = "caller mutation after scan"
+        return {"block": False}
+
+    binding.pre_guards.append(guard)
+    binding.handler = lambda **args: handled.append(args) or "authorized aggregate"
+    binding.classify = lambda _result: frozenset({"aggregate_summary"})
+    if invalid:
+        args = {"opaque": object()} if invalid == "object" else []
+        with pytest.raises(ToolExecutionBlocked, match="JSON object"):
+            engine.runner.execute(**engine.scope.model_dump(), agent_id="analyst",
+                grant_id=grants["analyst"], tool_name="calculate", args=args)
+        assert scanned == handled == []
+        assert [event.phase for event in engine.runner.events] == ["proposed", "denied"]
+    else:
+        engine.runner.execute(**engine.scope.model_dump(), agent_id="analyst",
+            grant_id=grants["analyst"], tool_name="calculate", args=original)
+        assert handled == [expected]
+        assert len(scanned) == 1 and scanned[0]["rows"] == expected["rows"]
+        assert [event.phase for event in engine.runner.events] == ["proposed", "started", "completed"]
+
+
 @pytest.mark.parametrize("remaining,failure,expected", [
     (1, None, ["alpha"]), (2, "exception", ["beta"]),
     (2, "invalid", ["beta"]), (0, None, []),

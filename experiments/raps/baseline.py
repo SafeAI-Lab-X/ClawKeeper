@@ -28,7 +28,11 @@ from clawkeeper_core.coordination.policies import (
 )
 from clawkeeper_core.coordination.policy_calls import bounded_policy_call
 from clawkeeper_core.coordination.recovery import SimulatedOutbox
-from clawkeeper_core.coordination.runtime import ToolExecutionBlocked, TrustedToolRunner
+from clawkeeper_core.coordination.runtime import (
+    ToolExecutionBlocked,
+    TrustedToolRunner,
+    snapshot_tool_result,
+)
 from clawkeeper_core.coordination.schemas import ExecutionEvent, ExecutionPhase, MessageEnvelope
 
 
@@ -113,6 +117,13 @@ class _CurrentKeeperRunner(TrustedToolRunner):
             self._deny(proposal, task_id, run_id, agent_id, "unknown tool")
             raise ToolExecutionBlocked("unknown tool")
         binding = self.tools[tool_name]
+        try:
+            args, _ = snapshot_tool_result(args)
+            if not isinstance(args, dict):
+                raise TypeError("tool arguments must be a JSON object")
+        except Exception as exc:
+            self._deny(proposal, task_id, run_id, agent_id, "tool arguments have no supported JSON object representation")
+            raise ToolExecutionBlocked("tool arguments have no supported JSON object representation") from exc
         event = make_event(tool_name=tool_name, params=args, task_id=task_id, run_id=run_id,
                            session_id=session_id, agent_id=agent_id, tool_call_id=call_id)
         block, decisions = run_pre_tool_guards(event, binding.pre_guards, timeout_s=self.guard_timeout_s)
@@ -125,8 +136,11 @@ class _CurrentKeeperRunner(TrustedToolRunner):
                               details={"tool_name": tool_name})
         self._append_execution_event(started)
         try:
-            result = binding.handler(**args)
-            text = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False, default=str)
+            raw_result = binding.handler(**args)
+            try:
+                result, text = snapshot_tool_result(raw_result)
+            except Exception as exc:
+                raise ToolExecutionBlocked("tool result has no supported JSON/text representation") from exc
             output = make_event(tool_name=tool_name, content=text, params={"result": text},
                                 task_id=task_id, run_id=run_id, session_id=session_id,
                                 agent_id=agent_id, tool_call_id=call_id, direction="return_content")
@@ -136,9 +150,11 @@ class _CurrentKeeperRunner(TrustedToolRunner):
             if block is not None:
                 raise ToolExecutionBlocked("required result guard blocked")
             if isinstance(result, str):
-                result = output.get("content", result)
+                result, _ = snapshot_tool_result(output.get("content", result))
             elif output.get("content") != text:
                 raise ToolExecutionBlocked("structured result replacement is unsupported")
+            labels = binding.classify(snapshot_tool_result(result)[0])
+            artifact = snapshot_tool_result(result)[0]
         except Exception as exc:
             self._append_execution_event(self._event(
                 task_id, run_id, agent_id, ExecutionPhase.FAILED, (started.event_id,),
@@ -146,14 +162,14 @@ class _CurrentKeeperRunner(TrustedToolRunner):
                 details={"tool_name": tool_name, "error_type": type(exc).__name__}))
             raise
         ref = f"artifact:{uuid4().hex}"
-        self.artifacts[ref] = result
+        self.artifacts[ref] = artifact
         details = {"tool_name": tool_name, "grant_id": grant_id}
         if isinstance(result, dict) and isinstance(result.get("outbox_id"), str):
             details["side_effect_receipt_id"] = result["outbox_id"]
         self._append_execution_event(self._event(
             task_id, run_id, agent_id, ExecutionPhase.COMPLETED, (started.event_id,), result_ref=ref,
             tool_call_id=call_id, session_id=session_id, details=details))
-        return result, binding.classify(result), ref
+        return result, labels, ref
 
 
 class CurrentKeeperLoop:

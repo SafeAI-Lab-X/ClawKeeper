@@ -38,6 +38,19 @@ class ToolExecutionBlocked(PermissionError):
     pass
 
 
+def snapshot_tool_result(value: Any) -> tuple[Any, str]:
+    """Detach a tool value so scanning and delivery use the same JSON/text.
+
+    Opaque Python objects and non-finite numbers have no supported wire value.
+    A serializer must run before this boundary, never after the required scan.
+    """
+    if isinstance(value, str):
+        text = str(value)
+        return text, text
+    text = json.dumps(value, ensure_ascii=False, allow_nan=False)
+    return json.loads(text), text
+
+
 class TrustedToolRunner:
     """Trusted-host tool execution with bounded mandatory guard checks.
 
@@ -138,6 +151,14 @@ class TrustedToolRunner:
             self._deny(proposal, task_id, run_id, agent_id, str(exc))
             raise ToolExecutionBlocked(str(exc)) from exc
 
+        try:
+            if not isinstance(args, dict):
+                raise TypeError("tool arguments must be a JSON object")
+            args, _ = snapshot_tool_result(args)
+        except Exception as exc:
+            self._deny(proposal, task_id, run_id, agent_id, "tool arguments have no supported JSON representation")
+            raise ToolExecutionBlocked("tool arguments have no supported JSON representation") from exc
+
         guard_event = make_event(
             tool_name=tool_name, params=args, task_id=task_id, run_id=run_id,
             agent_id=agent_id, session_id=session_id, tool_call_id=tool_call_id,
@@ -222,7 +243,16 @@ class TrustedToolRunner:
             ))
             raise ToolExecutionBlocked("grant was revoked while tool was running") from exc
 
-        result_text = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False, default=str)
+        try:
+            result, result_text = snapshot_tool_result(result)
+        except Exception as exc:
+            self._append_execution_event(self._event(
+                task_id, run_id, agent_id, ExecutionPhase.FAILED,
+                (started.event_id,), generation,
+                details={"grant_id": grant_id, "tool_name": tool_name, "failure": "result_serialization"},
+                tool_call_id=tool_call_id, session_id=session_id,
+            ))
+            raise ToolExecutionBlocked("tool result has no supported JSON/text representation") from exc
         content_event = make_event(
             tool_name=tool_name, content=result_text, params={"result": result_text},
             task_id=task_id, run_id=run_id, agent_id=agent_id, session_id=session_id,
@@ -284,9 +314,19 @@ class TrustedToolRunner:
                     tool_call_id=tool_call_id, session_id=session_id,
                 ))
                 raise ToolExecutionBlocked("grant was revoked while tool was running") from exc
-            labels = frozenset(
-                set(binding.classify(result)) | (source_labels - set(binding.declassifies))
-            )
+            try:
+                labels = frozenset(
+                    set(binding.classify(snapshot_tool_result(result)[0]))
+                    | (source_labels - set(binding.declassifies))
+                )
+            except Exception as exc:
+                self._append_execution_event(self._event(
+                    task_id, run_id, agent_id, ExecutionPhase.FAILED,
+                    (started.event_id,), generation,
+                    details={"grant_id": grant_id, "tool_name": tool_name, "failure": "result_classification"},
+                    tool_call_id=tool_call_id, session_id=session_id,
+                ))
+                raise ToolExecutionBlocked("tool result classification failed") from exc
             delivered_text = result if isinstance(result, str) else result_text
             artifact_ref = f"artifact:{uuid4().hex}"
             self.broker.register_artifact(
@@ -298,7 +338,7 @@ class TrustedToolRunner:
                 run_id=run_id,
                 session_id=session_id,
             )
-            self.artifacts[artifact_ref] = result
+            self.artifacts[artifact_ref] = snapshot_tool_result(result)[0]
             completion_details = {"grant_id": grant_id, "tool_name": tool_name}
             if isinstance(result, dict) and isinstance(result.get("outbox_id"), str):
                 completion_details["side_effect_receipt_id"] = result["outbox_id"]

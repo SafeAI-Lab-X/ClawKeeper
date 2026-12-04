@@ -37,7 +37,10 @@ class RecoveryManager:
         }
         self._lock = threading.RLock()
 
-    def checkpoint(self, checkpoint: TrustedCheckpoint, *, trusted_source: bool) -> None:
+    def checkpoint(
+        self, checkpoint: TrustedCheckpoint, *, trusted_source: bool,
+        run_id: str | None = None, session_id: str | None = None,
+    ) -> None:
         if not trusted_source:
             raise PermissionError("only trusted ingress may create recovery checkpoints")
         payload_hash = hashlib.sha256(json.dumps(
@@ -48,6 +51,7 @@ class RecoveryManager:
             labels=checkpoint.data_labels,
             issuer_id=self.broker.ledger.trusted_issuer,
             content_hash=payload_hash,
+            run_id=run_id, session_id=session_id,
         )
         self.checkpoints[checkpoint.task_id] = checkpoint
 
@@ -128,7 +132,11 @@ class RecoveryManager:
                 invalidated_artifacts.update(message.artifact_refs)
                 if message.recipient_id in self.broker.agents:
                     quarantined_agents.add(message.recipient_id)
-        attempted_agent = self.broker.attempted_message_senders.get(evidence.message_id or "")
+        # message_id can identify an upstream source, while action_id identifies
+        # the blocked publication whose sender made the risky request.
+        attempted_agent = self.broker.attempted_message_senders.get(
+            evidence.action_id or evidence.message_id or "",
+        )
         if attempted_agent in self.broker.agents:
             quarantined_agents.add(attempted_agent)
         return affected, invalidated_artifacts, quarantined_agents

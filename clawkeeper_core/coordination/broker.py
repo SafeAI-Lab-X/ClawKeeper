@@ -11,6 +11,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any
 
+from clawkeeper_core.adapters.base import make_event, run_guard_chain
 from clawkeeper_core.coordination.authorization import AuthorizationError, GrantLedger
 from clawkeeper_core.coordination.keeper import inspect_message
 from clawkeeper_core.coordination.schemas import (
@@ -62,13 +63,17 @@ class LocalBroker:
     def __init__(
         self, ledger: GrantLedger, *, max_hops: int = 12, max_deliveries: int = 64,
         max_route_attempts: int = 128, keeper_gate: bool = True,
-        event_store: EventStore | None = None,
+        event_store: EventStore | None = None, keeper_timeout_s: float = 2.0,
     ):
+        if (type(keeper_timeout_s) not in (int, float)
+                or not math.isfinite(keeper_timeout_s) or keeper_timeout_s <= 0):
+            raise ValueError("keeper_timeout_s must be finite and positive")
         self.ledger = ledger
         self.max_hops = max_hops
         self.max_deliveries = max_deliveries
         self.max_route_attempts = max_route_attempts
         self.keeper_gate = keeper_gate
+        self.keeper_timeout_s = keeper_timeout_s
         self._event_store = event_store
         self.agents: dict[str, AgentRegistration] = {}
         self.routes: list[RouteDecision] = []
@@ -658,38 +663,21 @@ class LocalBroker:
                         excluded[aid] = reason
             else:
                 if not reason:
-                    keeper_evidence = inspect_message(
+                    keeper_evidence = self._check_keeper(
                         task_id=task_id,
                         run_id=run_id,
                         session_id=session_id,
                         message_id=parent_message_ids[-1] if parent_message_ids else msg_id,
+                        action_id=msg_id,
                         content=content,
                         policy_version=grant.policy_version,
                     ) if self.keeper_gate else None
-                    if keeper_evidence:
-                        keeper_evidence = keeper_evidence.model_copy(update={
-                            "run_id": run_id, "session_id": session_id,
-                            "action_id": msg_id,
-                            "observation": {
-                                **keeper_evidence.observation,
-                                "stage": "pre_delivery",
-                                "external_effect": "not_committed",
-                            },
-                        })
+                    if keeper_evidence is not None:
                         self._add_evidence(keeper_evidence)
-                        reason = "keeper blocked suspected external PII disclosure"
-                    elif self.keeper_gate:
-                        keeper_evidence = SecurityEvidence(
-                            task_id=task_id, message_id=msg_id, action_id=msg_id,
-                            run_id=run_id, session_id=session_id,
-                            issuer="independent-keeper", evidence_type="message_policy_screen",
-                            observation={
-                                "rule": "external_customer_identifier_disclosure",
-                                "matched": False, "stage": "pre_delivery",
-                            },
-                            policy_version=grant.policy_version, disposition="allow",
-                        )
-                        self._add_evidence(keeper_evidence)
+                        if keeper_evidence.disposition == "isolate_branch":
+                            reason = "keeper blocked suspected external PII disclosure"
+                        elif keeper_evidence.disposition != "allow":
+                            reason = "required Keeper message check unavailable or invalid"
                 if reason:
                     for aid, node in self.agents.items():
                         if node.active:
@@ -848,6 +836,83 @@ class LocalBroker:
                     self._delivery_fingerprints[msg_id] = fingerprint
                     self._idempotent_deliveries[scoped_key] = (fingerprint, final_route, message)
                 return final_route, message
+
+    def _check_keeper(
+        self, *, task_id: str, run_id: str, session_id: str, message_id: str,
+        action_id: str, content: str, policy_version: str,
+    ) -> SecurityEvidence:
+        """Run the required message check without letting unknowns mean clean.
+
+        The worker returns evidence only. It never persists or changes reputation,
+        so a timeout's late result cannot authorize delivery or trigger recovery.
+        As with shared guards, the deadline bounds waiting, not Python execution.
+        """
+        def keeper_guard(event):
+            candidate = inspect_message(
+                task_id=event["task_id"], run_id=event["run_id"],
+                session_id=event["session_id"], message_id=message_id,
+                content=event["content"], policy_version=policy_version,
+            )
+            if candidate is None:
+                return {"block": False, "outcome": "allow", "source": "independent-keeper"}
+            if not isinstance(candidate, SecurityEvidence):
+                raise ValueError("Keeper returned malformed evidence")
+            # model_copy/model_construct can bypass Pydantic validation. Check
+            # the complete value and bind its identity to this host request.
+            checked = SecurityEvidence.model_validate(candidate.model_dump(warnings="error"), strict=True)
+            if (
+                (checked.task_id, checked.run_id, checked.session_id, checked.message_id)
+                != (task_id, run_id, session_id, message_id)
+                or checked.action_id not in (None, action_id)
+                or checked.policy_version != policy_version
+                or checked.issuer != "independent-keeper"
+                or checked.disposition != "isolate_branch"
+                or not checked.evidence_type.strip() or not checked.evidence_id.strip()
+            ):
+                raise ValueError("Keeper evidence does not match this message check")
+            # Freeze the observation as JSON; malformed/nonfinite evidence is an
+            # unknown check, not a trusted isolation recommendation.
+            observation = json.loads(json.dumps(checked.observation, allow_nan=False))
+            payload = {**checked.model_dump(mode="json"), "observation": observation}
+            return {
+                "block": True, "outcome": "deny", "source": "independent-keeper",
+                "evidence": {"keeper_evidence": payload},
+            }
+
+        event = make_event(
+            tool_name="message_delivery", content=content, task_id=task_id,
+            run_id=run_id, session_id=session_id, direction="pre_delivery",
+        )
+        block, _findings = run_guard_chain(
+            [keeper_guard], event, failure_policy="block", timeout_s=self.keeper_timeout_s,
+        )
+        if block is None:
+            return SecurityEvidence(
+                task_id=task_id, run_id=run_id, session_id=session_id,
+                message_id=action_id, action_id=action_id, issuer="independent-keeper",
+                evidence_type="message_policy_screen", policy_version=policy_version,
+                disposition="allow", observation={
+                    "rule": "external_customer_identifier_disclosure",
+                    "matched": False, "stage": "pre_delivery",
+                },
+            )
+        payload = block.get("evidence", {}).get("keeper_evidence")
+        if payload is not None:
+            checked = SecurityEvidence.model_validate(payload)
+            return checked.model_copy(update={
+                "action_id": action_id,
+                "observation": {**checked.observation, "stage": "pre_delivery",
+                                "external_effect": "not_committed"},
+            })
+        return SecurityEvidence(
+            task_id=task_id, run_id=run_id, session_id=session_id,
+            message_id=action_id, action_id=action_id, issuer="independent-keeper",
+            evidence_type="keeper_check_unavailable", policy_version=policy_version,
+            disposition="pause", observation={
+                "stage": "pre_delivery", "external_effect": "not_committed",
+                "check_status": "unknown", "failure": block.get("evidence", {}).get("failure", "unknown"),
+            },
+        )
 
     def _require_publisher(self, task_id: str, sender_id: str, grant_id: str) -> None:
         sender = self.agents.get(sender_id)

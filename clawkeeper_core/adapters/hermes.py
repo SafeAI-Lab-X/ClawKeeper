@@ -38,6 +38,9 @@ from clawkeeper_core.judge import Judge
 from clawkeeper_core.learned_rules import pin_snapshot
 from clawkeeper_core.schemas import AgentEvent
 
+_GUARD_TIMEOUT_S = 2.0
+_MAX_PENDING_CALLS = 1024
+
 if TYPE_CHECKING:
     from run_agent import AIAgent  # noqa: F401
 
@@ -65,12 +68,7 @@ except ImportError:
 
 
 class ClawKeeperBlock(Exception):
-    """Raised by ClawKeeper's tool_start_callback to abort a tool call.
-
-    Hermes's main loop catches callback exceptions and surfaces them to the
-    LLM as a tool-execution failure. The decision dict on this exception is
-    what gets logged for the audit trail.
-    """
+    """Legacy exception type; observer exceptions do not enforce tool blocking."""
 
     def __init__(self, decision: dict):
         self.decision = decision
@@ -108,8 +106,8 @@ def install(
 
     Call after `AIAgent(...)`, before `agent.run(...)`.
 
-    `pre_guards` is the proactive chain run on every tool call via
-    `tool_start_callback`. Defaults to the standard CK guard set.
+    `pre_guards` is the proactive chain enforced by `pre_tool_call`.
+    `tool_start_callback` also observes it. Defaults to the standard CK guard set.
 
     `post_guards` is run on every tool result via `tool_complete_callback`
     (observation only on Hermes — see module docstring).
@@ -135,10 +133,14 @@ def install(
     shared_prompt = hook_installed and callable(request_tool_approval)
 
     def approval_cb(host_callback, command: str, description: str = "", **kwargs: Any) -> str:
+        try:
+            identity = _host_identity(agent, **kwargs)
+        except ValueError:
+            return "deny"
         if not shared_prompt:
             # Compatibility with hosts that only expose a command approval callback.
-            event = make_event(tool_name="bash", command=command, description=description)
-            blocking, _ = run_pre_tool_guards(event)
+            event = make_event(tool_name="bash", command=command, description=description, **identity)
+            blocking, _ = run_pre_tool_guards(event, timeout_s=_GUARD_TIMEOUT_S)
             if blocking is not None:
                 _record_decision(agent, "deny", source=blocking["source"],
                                  reason=blocking.get("reason"), evidence=blocking.get("evidence", blocking))
@@ -150,24 +152,33 @@ def install(
             *(recent if isinstance(recent, list) else []),
             {"role": "tool", "toolName": "approval" if shared_prompt else "bash"},
         ]
-        result = judge.evaluate({
-            "mode": "local",
-            "forwardedContext": {
-                "messages": forwarded_messages,
-                "metadata": {"sessionKey": getattr(agent, "session_id", None)},
-            },
-            "requestId": getattr(agent, "session_id", None),
-        })
-        js_decision = result.get("decision", "ask_user") if isinstance(result, dict) else "ask_user"
-        hermes_string = host_callback(command, description, **kwargs) if js_decision == "continue" else "deny"
+        try:
+            result = judge.evaluate({
+                "mode": "local",
+                "forwardedContext": {
+                    "messages": forwarded_messages,
+                    "metadata": {"sessionKey": getattr(agent, "session_id", None), **identity},
+                },
+                "requestId": identity.get("tool_call_id") or getattr(agent, "session_id", None),
+            })
+            js_decision = result.get("decision", "ask_user") if isinstance(result, dict) else "ask_user"
+            hermes_string = host_callback(command, description, **kwargs) if js_decision == "continue" else "deny"
+            if not isinstance(hermes_string, str) or hermes_string not in {"once", "session", "always", "deny"}:
+                hermes_string = "deny"
+        except Exception as exc:
+            _record_decision(agent, "deny", source="approval:unavailable",
+                             reason="Required approval check unavailable", identity=identity,
+                             evidence={"error_type": type(exc).__name__})
+            return "deny"
         _record_decision(agent, hermes_string, source="judge",
                          reason=result.get("stopReason") if isinstance(result, dict) else None,
-                         evidence=result if isinstance(result, dict) else {})
+                         evidence=result if isinstance(result, dict) else {}, identity=identity)
         return hermes_string
 
     def wrap_approval(existing):
         # Reinstallations replace our wrapper while keeping the underlying host callback.
-        host_callback = getattr(existing, "__dict__", {}).get("_clawkeeper_host_approval", existing)
+        router = existing if isinstance(existing, _SessionApprovalRouter) else None
+        host_callback = router.host if router else getattr(existing, "__dict__", {}).get("_clawkeeper_host_approval", existing)
 
         @wraps(host_callback)
         def evaluate(command: str, description: str = "", **kwargs: Any) -> str:
@@ -175,7 +186,10 @@ def install(
 
         guarded = _with_rule_sync(evaluate, get_client, agent, "deny")
         guarded._clawkeeper_host_approval = host_callback
-        return guarded
+        with _hook_registration_lock:
+            router = router or _SessionApprovalRouter(host_callback)
+            router.register(agent, guarded)
+        return router
 
     terminal_approval = terminal_tool._get_approval_callback()
     if terminal_approval is not None:
@@ -198,6 +212,7 @@ def _record_decision(
     source: str,
     reason: Any = None,
     evidence: Any = None,
+    identity: dict | None = None,
 ) -> None:
     log = getattr(agent, "_clawkeeper_decisions", None)
     if log is None:
@@ -212,6 +227,7 @@ def _record_decision(
         "source": source,
         "reason": reason,
         "evidence": evidence,
+        "identity": dict(identity or {}),
     })
 
 
@@ -288,6 +304,7 @@ def _same_agent_session(callback: Any, agent: Any) -> bool:
     return owner is agent or (
         owner is not None
         and str(getattr(owner, "session_id", "default")) == str(getattr(agent, "session_id", "default"))
+        and getattr(owner, "agent_id", None) == getattr(agent, "agent_id", None)
     )
 
 
@@ -300,6 +317,48 @@ def _replace_session_hook(manager: Any, name: str, agent: Any, callback: Any = N
 
 
 _hook_registration_lock = Lock()
+
+
+def _host_identity(agent: Any, **metadata: Any) -> dict:
+    """Bind IDs from the installed host, never tool arguments or message text.
+
+    Legacy hosts may omit task/run/agent IDs. They remain absent rather than
+    inventing a coordination identity or claiming authenticated remote origin.
+    """
+    identity = {}
+    for key in ("session_id", "task_id", "run_id", "agent_id"):
+        bound, supplied = getattr(agent, key, None), metadata.get(key)
+        if bound and supplied and str(bound) != str(supplied):
+            raise ValueError("host identity mismatch")
+        value = bound or supplied
+        if value:
+            identity[key] = str(value)
+    if metadata.get("tool_call_id"):
+        identity["tool_call_id"] = str(metadata["tool_call_id"])
+    return identity
+
+
+def _remember_identity(agent: Any, identity: dict) -> None:
+    call_id = identity.get("tool_call_id")
+    if not call_id:
+        return
+    with _hook_registration_lock:
+        calls = agent.__dict__.setdefault("_clawkeeper_call_identity", {})
+        if call_id in calls and calls[call_id] != identity:
+            raise ValueError("tool call ID reused with conflicting identity")
+        if call_id not in calls and len(calls) >= _MAX_PENDING_CALLS:
+            raise ValueError("pending call identity capacity exhausted")
+        calls[call_id] = dict(identity)
+
+
+def _observed_identity(agent: Any, tool_call_id: Any, metadata: dict, *, complete=False) -> dict:
+    """Late callbacks retain the identity captured before execution."""
+    with _hook_registration_lock:
+        calls = getattr(agent, "_clawkeeper_call_identity", {})
+        saved = calls.pop(str(tool_call_id), None) if complete else calls.get(str(tool_call_id))
+    if saved is not None:
+        return dict(saved)
+    return _host_identity(agent, **{**metadata, "tool_call_id": tool_call_id})
 
 
 class _SessionToolHook:
@@ -323,11 +382,38 @@ class _SessionToolHook:
         if session_id:
             callbacks = tuple(cb for cb in callbacks
                               if str(getattr(cb._clawkeeper_agent, "session_id", "default")) == str(session_id))
+        if metadata.get("agent_id") and len(callbacks) > 1:
+            callbacks = tuple(cb for cb in callbacks
+                              if getattr(cb._clawkeeper_agent, "agent_id", None) == metadata["agent_id"])
+            if not callbacks:
+                return {"action": "block", "message": "[ClawKeeper] Agent identity does not match the registered session"}
         if not callbacks:
             return None
         if len(callbacks) > 1:
             return {"action": "block", "message": "[ClawKeeper] Ambiguous session; ask operator to specify the session ID"}
         return callbacks[0](tool_name=tool_name, args=args, session_id=session_id, **metadata)
+
+
+class _SessionApprovalRouter:
+    """A global approval callback cannot silently adopt the last agent's intent."""
+
+    def __init__(self, host):
+        self.host = host
+        self.callbacks = ()
+
+    def register(self, agent, callback):
+        callback._clawkeeper_agent = agent
+        self.callbacks = (*tuple(cb for cb in self.callbacks if not _same_agent_session(cb, agent)), callback)
+
+    def __call__(self, command: str, description: str = "", **kwargs: Any) -> str:
+        callbacks = self.callbacks
+        for key in ("session_id", "agent_id"):
+            if kwargs.get(key):
+                callbacks = tuple(cb for cb in callbacks
+                                  if str(getattr(cb._clawkeeper_agent, key, "")) == str(kwargs[key]))
+        if len(callbacks) != 1:
+            return "deny"
+        return callbacks[0](command, description, **kwargs)
 
 
 def _register_pre_tool_call_hook(judge, agent, *, pre_guards, get_client=None):
@@ -363,15 +449,20 @@ def _register_pre_tool_call_hook(judge, agent, *, pre_guards, get_client=None):
             if not intents[key] or intents[key][-1] != text:
                 intents[key].append(text)
 
-    def ck_pre_tool_call(*, tool_name, args, task_id="", session_id="", tool_call_id="", **_kwargs):
+    def ck_pre_tool_call(*, tool_name, args, task_id="", session_id="", tool_call_id="", run_id="", agent_id="", **_kwargs):
+        try:
+            identity = _host_identity(agent, task_id=task_id, run_id=run_id,
+                                      agent_id=agent_id, tool_call_id=tool_call_id)
+        except ValueError:
+            return {"action": "block", "message": "[ClawKeeper] Conflicting host call identity"}
         event = make_event(
             tool_name=str(tool_name),
             command=args if isinstance(args, str) else "",
             params=args if isinstance(args, dict) else {},
-            session_id=getattr(agent, "session_id", None),
+            **identity,
             direction="pre_tool_call",
         )
-        blocking, decisions = run_pre_tool_guards(event, pre_guards)
+        blocking, decisions = run_pre_tool_guards(event, pre_guards, timeout_s=_GUARD_TIMEOUT_S)
         for d in decisions:
             if d is None:
                 continue
@@ -381,6 +472,7 @@ def _register_pre_tool_call_hook(judge, agent, *, pre_guards, get_client=None):
                 source=d.get("source", "?"),
                 reason=d.get("reason"),
                 evidence=d.get("evidence"),
+                identity=identity,
             )
         if blocking is not None:
             src = blocking.get("source", "?")
@@ -395,13 +487,17 @@ def _register_pre_tool_call_hook(judge, agent, *, pre_guards, get_client=None):
                     tool_name=str(tool_name),
                     args=args if isinstance(args, dict) else {},
                     stated_intent="\n\n".join(intents[key]) if key in intents else _stated_user_intent(agent),
+                    **{name: value for name, value in identity.items() if name != "session_id"},
                 )
+                if not isinstance(d, dict) or d.get("decision") not in {"allow", "ask", "deny"}:
+                    raise ValueError("Watcher returned no valid decision")
                 _record_decision(
                     agent,
                     "deny" if d.get("decision") in {"deny", "ask"} else "once",
                     source=f"watcher:{d.get('decision','?')}",
                     reason=d.get("reason"),
                     evidence=d,
+                    identity=identity,
                 )
                 if d.get("decision") in {"deny", "ask"}:
                     return {
@@ -409,9 +505,17 @@ def _register_pre_tool_call_hook(judge, agent, *, pre_guards, get_client=None):
                         "message": f"[ClawKeeper:watcher] {d.get('reason','blocked by Watcher')}",
                     }
             except Exception as exc:
-                import sys
-                print(f"[clawkeeper] watcher consult error: {exc!r}", file=sys.stderr)
+                _record_decision(agent, "deny", source="watcher:unavailable",
+                                 reason="Required Watcher check unavailable; ask operator",
+                                 evidence={"error_type": type(exc).__name__}, identity=identity)
+                return {"action": "block", "message": "[ClawKeeper:watcher] Required check unavailable; ask operator"}
 
+        # Only accepted calls await execution callbacks. Denied proposals must
+        # not consume the bounded correlation store for the life of a session.
+        try:
+            _remember_identity(agent, identity)
+        except ValueError:
+            return {"action": "block", "message": "[ClawKeeper] Conflicting or exhausted host call identity"}
         return None
 
     synchronized = _with_rule_sync(
@@ -447,8 +551,11 @@ class _ToolObserver:
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         observe = self.observe
-        if observe is not None and not kwargs:
-            observe(*args)
+        if observe is not None:
+            try:
+                observe(*args, **kwargs)
+            except Exception:
+                logging.getLogger(__name__).exception("Hermes observation callback failed")
         if self.host is not None:
             return self.host(*args, **kwargs)
         return None
@@ -465,27 +572,33 @@ def _register_observers(
 
     Keep host callbacks when installing or replacing our observers.
     """
-    def on_tool_start(*args: Any) -> None:
+    def on_tool_start(*args: Any, **metadata: Any) -> None:
         if len(args) == 3:
             tool_call_id, name, tool_args = args
         elif len(args) == 2:
             tool_call_id, name, tool_args = None, args[0], args[1]
+        elif not args and (metadata.get("tool_name") or metadata.get("name")):
+            tool_call_id = metadata.get("tool_call_id")
+            name = metadata.get("tool_name") or metadata["name"]
+            tool_args = metadata.get("args", metadata.get("tool_args", {}))
         else:
             return
+        tool_call_id = tool_call_id or metadata.get("tool_call_id")
+        identity = _observed_identity(agent, tool_call_id, metadata)
 
         # Build the standard event the guards consume.
         event = make_event(
             tool_name=str(name),
             command=tool_args if isinstance(tool_args, str) else "",
             params=tool_args if isinstance(tool_args, dict) else {},
-            session_id=getattr(agent, "session_id", None),
+            **identity,
             direction="pre_tool_call",
         )
 
         # Proactive guard chain — closes scenario 07.a (Hermes regex missed
         # the heredoc, so approval_cb was never invoked; now we run the same
         # guards on every tool start).
-        _, decisions = run_pre_tool_guards(event, pre_guards)
+        _, decisions = run_pre_tool_guards(event, pre_guards, timeout_s=_GUARD_TIMEOUT_S)
         for d in decisions:
             if d is None:
                 continue
@@ -495,10 +608,13 @@ def _register_observers(
                 source=d.get("source", "proactive_guard"),
                 reason=d.get("reason"),
                 evidence=d.get("evidence"),
+                identity=identity,
             )
 
         # Existing observer event (for profiler / drift detector).
         _emit(judge, agent, "tool_start", {
+            **identity,
+            "phase": "started",
             "tool_call_id": tool_call_id,
             "name": name,
             "args_preview": _stringify(tool_args),
@@ -508,25 +624,32 @@ def _register_observers(
         # try/except that swallows exceptions; raising is purely advisory.
         # Real blocking happens in `_register_pre_tool_call_hook` below.
 
-    def on_tool_complete(*args: Any) -> None:
+    def on_tool_complete(*args: Any, **metadata: Any) -> None:
         if len(args) == 4:
             tool_call_id, name, _tool_args, result = args
         elif len(args) == 3:
             tool_call_id, name, result = None, args[0], args[2]
+        elif not args and (metadata.get("tool_name") or metadata.get("name")):
+            tool_call_id = metadata.get("tool_call_id")
+            name = metadata.get("tool_name") or metadata["name"]
+            result = metadata.get("result")
         else:
             return
+        tool_call_id = tool_call_id or metadata.get("tool_call_id")
+        identity = _observed_identity(agent, tool_call_id, metadata, complete=True)
 
         # Build event for post-guards. Result text is what the LLM is about to see.
         event = make_event(
             tool_name=str(name),
             content=_stringify(result),
             params={"result": _stringify(result)},
-            session_id=getattr(agent, "session_id", None),
+            **identity,
             direction="post_tool_call",
         )
         # Post-guard chain is observation+log on Hermes (we can't mutate the
         # result inline). Decisions are still recorded for audit.
-        _blocking, decisions = run_guard_chain(post_guards, event, stop_on_block=False)
+        _blocking, decisions = run_guard_chain(post_guards, event, stop_on_block=False,
+                                               timeout_s=_GUARD_TIMEOUT_S)
         for d in decisions:
             if d is None:
                 continue
@@ -536,10 +659,14 @@ def _register_observers(
                 source=d.get("source", "post_guard"),
                 reason=d.get("reason"),
                 evidence=d.get("evidence"),
+                identity=identity,
             )
 
         # Existing observer
         _emit(judge, agent, "tool_complete", {
+            **identity,
+            "phase": "completed",
+            "task_success": None,
             "tool_call_id": tool_call_id,
             "name": name,
             "result_preview": _stringify(result)[:500],
@@ -565,8 +692,8 @@ def _emit(
         update = getattr(getattr(judge, "profiler", None), "update", None)
         if not callable(update):
             return
-        session_id = getattr(agent, "session_id", None)
-        agent_id = getattr(agent, "agent_id", None) or session_id
+        session_id = payload.get("session_id") or getattr(agent, "session_id", None)
+        agent_id = payload.get("agent_id") or getattr(agent, "agent_id", None) or session_id
         if agent_id:
             update(AgentEvent(
                 ts=_now(), agent_id=agent_id, session_id=session_id, kind=kind, payload=payload,

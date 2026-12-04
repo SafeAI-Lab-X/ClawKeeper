@@ -170,11 +170,14 @@ def test_forked_host_gets_own_workers_and_keeps_parent_worker_alive(children):
         process.join()
 
 
-@pytest.mark.parametrize("phase", ["socketpair", "spawn", "registration", "closing"])
+@pytest.mark.parametrize("phase", ["socketpair", "spawn", "startup_pipe", "registration", "closing"])
 def test_fork_during_creation_closes_both_inherited_endpoints(monkeypatch, children, phase):  # noqa: PLR0915 -- keep scoped process/FD cleanup with the scenario
     ready, release = threading.Event(), threading.Event()
     endpoints, results, errors, peers = [], [], [], []
     real_pair, real_spawn, real_init = regex.socket.socketpair, subprocess.Popen, regex._Worker.__init__
+    real_fork_exec = getattr(subprocess, "_fork_exec", None)
+    if phase == "startup_pipe" and real_fork_exec is None:
+        pytest.skip("requires CPython's fork/exec subprocess startup")
     real_close = regex.socket.socket._real_close
     closing_paused = False
 
@@ -209,6 +212,15 @@ def test_fork_during_creation_closes_both_inherited_endpoints(monkeypatch, child
         pause("spawn")
         return real_spawn(*args, **kwargs)
 
+    def fork_exec(*args):
+        if phase == "startup_pipe":
+            # CPython passes the real startup error-pipe descriptors here.
+            # A host fork retaining its write end prevents Popen reading EOF,
+            # even after the regex subprocess has successfully exec'd.
+            endpoints.extend(args[12:14])
+            pause("startup_pipe")
+        return real_fork_exec(*args)
+
     def initialize(self):
         real_init(self)
         pause("registration")
@@ -222,6 +234,8 @@ def test_fork_during_creation_closes_both_inherited_endpoints(monkeypatch, child
     monkeypatch.setattr(regex.socket, "socketpair", pair)
     monkeypatch.setattr(regex.socket.socket, "_real_close", close)
     monkeypatch.setattr(subprocess, "Popen", spawn)
+    if real_fork_exec is not None:
+        monkeypatch.setattr(subprocess, "_fork_exec", fork_exec)
     monkeypatch.setattr(regex._Worker, "__init__", initialize)
     report_r, report_w = os.pipe()
     stop_r, stop_w = os.pipe()
@@ -231,9 +245,9 @@ def test_fork_during_creation_closes_both_inherited_endpoints(monkeypatch, child
     timer = None
     try:
         assert ready.wait(3)
-        if phase in {"socketpair", "closing"}:
-            # Fork must wait for socket creation/registration or kernel close
-            # to complete; another thread releases that critical section.
+        if phase in {"socketpair", "spawn", "startup_pipe", "closing"}:
+            # Fork must wait for socket creation, subprocess startup or kernel
+            # close; another thread releases the critical section.
             timer = threading.Timer(0.05, release.set)
             timer.start()
         with warnings.catch_warnings():
@@ -255,10 +269,13 @@ def test_fork_during_creation_closes_both_inherited_endpoints(monkeypatch, child
             finally:
                 os._exit(0)
         release.set()
-        thread.join(3)
-        assert not thread.is_alive() and not errors and results == [[0]]
         assert select.select([report_r], [], [], 3)[0]
-        assert json.loads(os.read(report_r, 4096)) == []
+        inherited = json.loads(os.read(report_r, 4096))
+        thread.join(3)
+        assert not thread.is_alive() and not errors and results == [[0]], (
+            f"worker startup incomplete; inherited descriptors: {inherited}; errors: {errors}"
+        )
+        assert inherited == []
         # Closing the owner's endpoint models abrupt host exit. No inherited
         # endpoint in the still-live fork may prevent the worker seeing EOF.
         regex._idle[0].connection.close()
@@ -267,13 +284,13 @@ def test_fork_during_creation_closes_both_inherited_endpoints(monkeypatch, child
         release.set()
         if timer is not None:
             timer.join()
-        thread.join(3)
         if child is not None:
             try:
                 os.kill(child, signal.SIGKILL)
             except ProcessLookupError:
                 pass
             os.waitpid(child, 0)
+        thread.join(3)
         for fd in (report_r, report_w, stop_r, stop_w):
             os.close(fd)
 

@@ -53,13 +53,18 @@ class _Worker:
             self.connection, self._child_connection = socket.socketpair()
             _workers.add(self)
         try:
-            self.process = subprocess.Popen(
-                [sys.executable, "-I", "-S", str(_WORKER), str(self._child_connection.fileno())],
-                pass_fds=(self._child_connection.fileno(),),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
+            # Popen owns a temporary startup error pipe until exec completes.
+            # A concurrent host fork must not inherit its write end: that
+            # would keep Popen waiting for EOF while the forked host lives.
+            # Popen's fork/exec path does not invoke Python at-fork callbacks.
+            with _pool_lock:
+                self.process = subprocess.Popen(
+                    [sys.executable, "-I", "-S", str(_WORKER), str(self._child_connection.fileno())],
+                    pass_fds=(self._child_connection.fileno(),),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
             if self.connection.fileno() < 0:
                 raise RegexResourceError("matching worker closed during startup")
         except BaseException:

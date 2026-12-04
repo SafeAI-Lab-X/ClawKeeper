@@ -39,6 +39,8 @@ jobs:
           clawkeeper_core/coordination
           clawkeeper_core/event_store.py
           examples/safe_collaboration
+          experiments/raps
+          tests/test_raps_*.py
           tests/test_coordination.py
           tests/test_event_store.py
           tests/test_mcp_contract.py
@@ -65,6 +67,19 @@ jobs:
         with:
           name: collaboration-evidence
           path: artifacts/ci-collaboration
+          if-no-files-found: ignore
+
+      - name: Run RAPS deterministic comparison and audit actual sink
+        run: |
+          python -m experiments.raps.evaluate --output artifacts/ci-raps
+          python -m experiments.raps.audit artifacts/ci-raps
+
+      - name: Preserve RAPS comparison evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: raps-protocol-evidence
+          path: artifacts/ci-raps
           if-no-files-found: ignore
 
       - name: Run OpenClaw shim HTTP round-trip tests

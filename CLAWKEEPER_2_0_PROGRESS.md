@@ -1,5 +1,48 @@
 # ClawKeeper Dynamic Collaboration Prototype Progress
 
+## RAPS first-hand implementation checkpoint: 2026-12-04
+
+- Active directory: independent clone `.local/raps-integration`, branch
+  `research/raps-integration`, base `6e51b2a`. Original workspace/backup preserved.
+  The complete goal remains active: full current-source host regression is missing;
+  no claim of real-model/full-host or full second-hand RAPS validation.
+- Twelve local source/CI commits are saved through `da8b1e9` (frozen experiment
+  commit). Earlier integration `092f588`, `dd23399`, `d85e7c9`; concurrency repair
+  `8bd89ce`; scoped state `65429de`; routing/policies `7eeffa8`; loop `313aa85`;
+  recovery `83b3265`; control contract `09cf017`; optional provider probe `9238d26`;
+  evaluator/probes `6586536`; CI/report checker `da8b1e9`. No new push/merge.
+- Final combined mechanism, compatibility, evaluator and fake-provider regression:
+  **320 passed / 6.86s**, `artifacts/raps_v1/20261204/final-mechanisms.xml`.
+  CI scoped Ruff passes. Earlier 240/201/128/63/58 subsets overlap; never sum.
+- Frozen nine-mode comparison: **180/180 started, zero unknown, independent audit
+  passed**, 17,685 durable events, 135 actual SQLite commits, zero real-model calls.
+  All modes clean 10/10. K-F/K-D/P-R0 actual risk PII 10/10 and legal 0/10;
+  S-F/S-D/P-R1 actual risk PII 0 and legal 0/10; R-F/R-D/P-R2 PII 0, legal 5/10,
+  recoverable N/U/R/F=5/0/5/0; five missing-checkpoint pauses per recovery mode.
+  Evidence: `artifacts/raps_v1/20261204/s4-evaluation-v1/`, independent audit
+  `s4-evaluation-v1.audit.json`, machine checklist `acceptance.json`.
+- Thirteen extra mechanism observations saved in `extra-mechanisms-final/`:
+  actual subscription-driven routing, no-dispatch member replacement, quality
+  feedback filtering later wrong work, high-reputation unauthorized nodes denied.
+  Prior wrong commits remain. These are deterministic development protocol probes.
+  Ten data pairs share one attack mechanism; main table normally one candidate.
+- Baselines are current common-guard experimental compatibility hosts with shared
+  original sink, not untouched upstream hosts or single-engine ablations. Frozen
+  12/3 A/B/C/D is historical and not pooled with this study. Model probe is default
+  dry-run, dedicated model-only grants and usage control; no actual API request,
+  Agent loop/tool/recovery execution, or fair live three-group runner validation.
+- Fork/Popen concurrency root cause fixed; actual module **21 passed**. Full-suite
+  requests failed before execution three times due to automatic approval service
+  disconnect (not an unsafe determination). Last request
+  `20261204082446302314874DHBUMayo`; preserve `full-suite-approval-failure.json`.
+  Historical full suite remains 1132 passed / 1 failed / 2 Hermes skips on 12/3.
+- Delivery: `docs/research/raps/STAGE_REPORT_20261204.md` and `RAPS_V1.md`, including
+  design, raw results, acceptance scope, reproducible commands and rollback.
+  Runtime/evaluation hashes frozen at `da8b1e9`; subsequent documentation only.
+- Next: run full pytest on an approved normal host; then expand independent risk
+  fixtures and fair budgeted end-to-end model runners. Do not equate passing local
+  protocol fixtures with general security, statistical noninferiority or host support.
+
 ## Stage report and experiment acceptance plan: 2026-12-03
 
 - Added `docs/research/raps/STAGE_REPORT_20261203.md`: current implementation,

@@ -1,5 +1,7 @@
 # RAPS v1：论文核对与 ClawKeeper 实现映射
 
+本文件保留原日期的整合/论文核查记录。2026-12-04 的实现、测试、提交与实验状态见 [最新阶段报告](STAGE_REPORT_20261204.md) 和 [RAPS v1 接口维护说明](RAPS_V1.md)。
+
 核对日期：2026-12-01。来源为仓库根目录 [2602.08009v1.pdf](../../../2602.08009v1.pdf)，共 18 页；以下页码均为 PDF 页码。SHA-256：`1fc3f9e42ed300e30e51540aa9f8872fce363947340384eb2266d18c218028ba`。
 
 题目：*Towards Adaptive, Scalable, and Robust Coordination of LLM Agents: A Dynamic Ad-Hoc Networking Perspective*。本文提出的 RAPS 是 Reputation-Aware Publish-Subscribe。本文件来自本地正文、附录及公式页核对，不代表已复现或验证论文数值。

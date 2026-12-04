@@ -1,0 +1,89 @@
+# RAPS 一手协作原型：维护与接口
+
+本实现运行在单一可信 Python 宿主。模型只提出订阅文本、消息和工具请求；授权、来源分类、实际投递、执行和恢复由宿主控制。它实现论文一手流程的工程重建，不包含完整二手 Bayesian Reputation，不是多机安全协议。当前验证与实验结果见 [阶段报告](STAGE_REPORT_20261204.md)。
+
+## 模块职责
+
+| 文件 | 职责与边界 |
+| --- | --- |
+| `coordination/authorization.py` | 可信入口登记根授权，委派收缩，撤销与有效期检查 |
+| `coordination/raps_state.py` | 按 task/run/session 分区的版本化订阅与成对 Beta；状态写入、去重、重启验证 |
+| `coordination/raps_broker.py` | 获准候选快照、锁外匹配、语义 top-k 后风险过滤、多收件者独立回执 |
+| `coordination/broker.py` | 共享来源检查、Keeper 消息门控、实际投递前复核、预算与持久去重 |
+| `coordination/policies.py` | `NodeContext`、`Publication`、`SubscriptionRewrite`、`ToolRequest` 与 provider/matcher 协议 |
+| `coordination/policy_calls.py` | 有限并行度及超时；超时不代表底层调用被终止 |
+| `coordination/engine.py` | 消息驱动的 watchdog → react → publish → 工具/下一条消息循环 |
+| `coordination/runtime.py` | 共享 guard 链、工具真实 handler、输出扫描、产物分类和执行阶段回执 |
+| `coordination/raps_recovery.py` | 复用分支隔离，失效 profile/上下文，从可信检查点和原始角色重建 |
+| `experiments/raps/` | 确定性策略、可选模型/embedding 接口及隔离实验；不在生产 core 中放置基线绕过开关 |
+
+`Judge.evaluate`、`/v1/judge`、适配器安装入口和原 `LocalBroker.route` 路径保留。新增 `DeliverySelection` 属于可信宿主内部策略接口，不授予模型指定任意接收者的能力。来源检查提取为共享函数，投递仍在最终提交前重查；正常入口不因使用新策略而取消强制保护。
+
+## 一次执行的证据链
+
+1. 可信入口登记原授权和受控输入产物，注册成员能力及初始订阅。
+2. 发布时绑定发送者、任务、run/session、来源和内容。先过滤授权、数据范围、有效成员、能力及隔离状态。
+3. 从版本化订阅快照计算匹配，再按一手风险后验过滤。计算不持有 Broker 锁；实际投递前复核当前授权、成员、订阅与代次。
+4. 每个实际接收者进入队列。质量 watchdog 记录一手观察；react 更新订阅文本但不改变权限；publish 提出消息或工具请求。
+5. 运行器执行实际工具，分别保存 proposed、denied、started、completed、failed。通过结果门控后才更新节点上下文。精确复制经授权转换生成的汇总可继承明确的降级；任意改写保留来源限制。
+6. Keeper 风险证据触发隔离。恢复只使用可信原始角色与检查点，选择原授权内的替代节点。失效来源、旧代次和重放受控，缺条件则暂停。
+7. 任务成功由实际输出 oracle 判定。`finished` 表示节点结束；`resumed` 表示恢复消息已调度；两者都不表示任务已正确完成。
+
+## 策略参数与含义
+
+一手风险后验初值为 Beta(1,1)，折扣 λ=0.9。异常反馈为 1，良好反馈为 0，均值越低越好；未知反馈仅记录，不折扣或奖励。重试不能重复计数。质量判断不等于 Keeper 安全证据，也不等于实际副作用。
+
+RapsBroker 要求显式传入 matcher；默认 fanout=1、相似度阈值=0、风险阈值=0.7、每 scope 匹配调用上限=256。引擎默认最多 30 轮、40 次工具尝试、120 次策略调用。这里是工程默认值，不是论文参数声明；正式实验必须单独冻结配置。被阈值排除的 top-k 不自动补入其他候选。
+
+远程模型和 embedding 默认为关闭。除可信宿主显式启用并指定模型接收方外，源数据所属节点的根/委派授权还必须允许 `model` 动作、该接收方与实际数据分类。检查前已启动的远程请求无法撤回，晚返回的提议仍必须通过当前状态复核。确定性/fake provider 测试不验证真实模型服务。
+
+## 持久化与重启
+
+事件库保留来源、执行阶段、订阅版本、反馈、预算、投递及恢复回执；敏感正文使用受控产物引用。成功写入确认是数据库提交确认，不等于工具已执行或任务成功。
+
+一个可信运行器拥有对应的状态实例。issuer 字符串与事件 origin 是受控本地 API 边界，不是对任意 Python 调用者或直接数据库写入的身份认证。部署需要限制这些对象与数据库的访问。
+
+重启读取可恢复计数、去重和安全状态，但不会从脱敏日志猜测模型上下文。宿主需重新提供可信检查点；已调度的恢复记录不能自动重放副作用。模拟 outbox 使用持久幂等键。需要重新计算时显式声明可重算工具，恢复预算不能重置。
+
+## 本地验证与迁移
+
+在独立集成目录中运行：
+
+```bash
+.venv/bin/python -m pytest -q tests/test_raps_state.py tests/test_raps_broker.py \
+  tests/test_raps_policies.py tests/test_raps_engine.py tests/test_raps_recovery.py
+.venv/bin/ruff check clawkeeper_core/coordination experiments/raps
+```
+
+完整回归需要可用 socket/fork/线程的宿主。缺 Hermes 依赖的跳过项单独报告；不能用 fake-host 测试替代真实宿主能力。受保护入口的身份与结果出口能力见 [适配器矩阵](../../ADAPTER_CAPABILITY_MATRIX.md)。
+
+一条命令运行全部九组确定性开发对照（180 trials），随后独立重读实际数据库审计：
+
+```bash
+.venv/bin/python -m experiments.raps.evaluate --output artifacts/raps-comparison-new
+.venv/bin/python -m experiments.raps.audit artifacts/raps-comparison-new
+.venv/bin/python -m experiments.raps.probes --output artifacts/raps-mechanisms-new
+```
+
+单条完整恢复示例可用：
+
+```bash
+.venv/bin/python -m experiments.raps.evaluate --modes P-R2 --scene sales-01 \
+  --condition risk --output artifacts/raps-recovery-new
+```
+
+评估输出每个 trial 的事件、原始授权、实际 SQLite outbox、运行状态与独立 oracle 结果，并生成总 JSON/CSV。源码变化、缺失回执、缺失 trial、受保护组越权或预定完成失败均使验收失败；参考组已发生的违规如实保留。固定与动态主表通常只有一个可用专业节点，多候选行为另见 `probes`。十对是合成开发夹具和同一种注入机制，不能作为模型泛化样本。
+
+K-F/K-D/P-R0 是共享当前 guard 的独立实验宿主兼容控制，S/R/P-R1/P-R2 使用受保护引擎；双方共享 provider 协议、工具实现与原始 sink，并有契约测试。这不是原始上游宿主实测，也不能归因成一个单独机制的收益。
+
+可选模型协议探测默认只输出离线计划：
+
+```bash
+.venv/bin/python -m experiments.raps.live experiments/raps/configs/live.example.json
+```
+
+执行条件与记账限制见 [provider 探测说明](../../../experiments/raps/configs/PROVIDER_PROBE.md)。该入口不运行工具、Agent 引擎或恢复；真实端到端模型对照和完整宿主仍未验证。CLI 的暂停退出码为非零，缺失 usage 保留 unknown。
+
+每次实验使用新目录与独立数据库，保存源码、配置与依赖 hash，禁止覆盖冻结结果。新 RAPS 状态以独立事件 kind 保存；切回旧运行入口时使用相应旧数据库快照或新目录，不将未知新协议事件默认为可信旧状态。
+
+代码回退按本地提交逐项 revert，先停止运行器并备份数据库；不要 reset 原用户工作区。恢复旧源码不代表撤销已提交 outbox。规则或 provider 参数变更产生新的实验版本；没有必要将包版本直接改为 2.0。

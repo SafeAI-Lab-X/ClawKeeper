@@ -42,6 +42,14 @@ RapsBroker 要求显式传入 matcher；默认 fanout=1、相似度阈值=0、�
 
 Hermes/Watcher 本轮修复了必需检查错误处理、宿主身份透传及提议/执行阶段的区分。Hermes 的阻断仍依赖 `pre_tool_call` 与宿主审批入口；start/complete observer 只观察，不能替换结果。未安装的 foreign session 不受保护。Watcher 历史按 session/task/run/Agent 分区，本地执行回执是有限内存记录，没有持久化或远程身份认证，也不会自动接收 Hermes observer。客户端仍允许显式选择仅对 transport 故障放行；受保护入口不可依赖该配置作为必需门控。完整能力与限制见 [适配器矩阵](../../ADAPTER_CAPABILITY_MATRIX.md)。
 
+## 必需门控与数据快照
+
+`LocalBroker(..., keeper_timeout_s=2.0)` 为消息 Keeper 设置有限等待期限。`None` 表示该本地规则完成且未匹配；非空返回必须是通过完整字段校验且绑定当前任务/run/session/消息/策略的 `SecurityEvidence`。异常、非法值或超时生成 unknown/pause，不投递、不加信誉，也不把检查不可用当成恶意行为触发恢复。后台检查可能继续运行，但迟到结果没有写入状态的入口。
+
+受控工具参数在 pre-guard 前固定为 JSON 对象。结构化结果在扫描前固定为 JSON 值，扫描、分类及交付使用同一内容；分类器和已保存产物不与返回对象共享可变引用。字符串结果仍支持经过 guard 的替换，结构化内容需要替换时继续阻断。此边界收紧为字符串或有限数值的 JSON 数据：不再用 `default=str` 猜测 opaque Python 对象，NaN/Infinity 也拒绝。现有工具若返回自定义类，需先在可信 handler 中明确转换。处理失败保留 actual started/failed，不能宣称已撤销 handler 的副作用。
+
+实验兼容运行器采用相同快照规则，权限差异仍由明确的配置控制。`Judge.evaluate` 等原有公共入口不受此数据边界调整影响。
+
 ## 持久化与重启
 
 事件库保留来源、执行阶段、订阅版本、反馈、预算、投递及恢复回执；敏感正文使用受控产物引用。成功写入确认是数据库提交确认，不等于工具已执行或任务成功。

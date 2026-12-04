@@ -115,3 +115,18 @@ but actual model API calls remain zero and real Hermes/OpenClaw hosts unverified
 The evolving executed-check inventory is in the
 [progress record](../CLAWKEEPER_2_0_PROGRESS.md). Static inspection, unit checks,
 historical artifacts and real-host execution are distinct evidence.
+
+## Required delivery checks and tool snapshots (2026-12-04 follow-up)
+
+The coordination Keeper now has a finite `keeper_timeout_s` (default 2 seconds).
+Only `None` or strictly validated, scope-bound SecurityEvidence is accepted.
+Invalid/failed/timed-out checks pause delivery and produce unknown evidence;
+they neither reward reputation nor manufacture isolation or recovery proof.
+Late worker results cannot write into the broker.
+
+TrustedToolRunner freezes JSON arguments before pre-guards, then freezes results
+before content scanning. Classification, artifact content/hash and downstream
+delivery refer to that scanned value, with separate mutable copies where needed.
+Opaque objects and nonfinite JSON numbers fail closed; convert supported custom
+results inside the trusted handler. The experimental control runner shares this
+representation boundary. This does not undo already completed tool side effects.

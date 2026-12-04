@@ -1,5 +1,50 @@
 # ClawKeeper Dynamic Collaboration Prototype Progress
 
+## Final local completion audit: 2026-12-04 — source bc48f59
+
+- Current branch `research/raps-integration`, isolated clone `.local/raps-integration`.
+  Source commits added: `f118a4b` required message Keeper timeout/type/identity gate;
+  `bc48f59` detached JSON/text tool inputs and outputs, with matched control semantics.
+  Original worktree/drafts remain untouched except its progress pointer. No push.
+- The completion audit found and repaired two real local gaps rather than treating
+  prior green tests as proof of completion: falsey illegal Keeper output previously
+  meant clean, and mutable tool values could differ between scanning and delivery.
+  Both have actual-behavior counterexamples. Invalid Keeper checks now pause without
+  clean reputation or false isolation; late results cannot write back. JSON/text
+  snapshots bind handler args, scanned result, classification and delivered content.
+- Source freeze `bc48f59f972f186c37cb03be5d25888e0e9f3639`, hash
+  `b27d6a69a665d7b787375753a0d85220a300a40c627a78b5ec9043e3d2daf485`.
+  Combined current-source regression **455 passed, 1 deselected / 10.77s**.
+  The one HTTP TestClient case remains present and requires normal-host validation.
+  Keeper 131-case and baseline 69-case subsets overlap the combined suite; do not sum.
+  Scoped Ruff passed. Early test-development failures remain in their original XMLs.
+- Re-executed v3 comparison **180/180, unknown 0, independent audit passed**;
+  reopened actual databases: 17,685 events and 135 outbox commits. Outcomes unchanged:
+  all modes clean 10/10; protected actual PII 0/10; recovery modes risk legal 5/10,
+  predeclared recoverable 5/5 and missing-checkpoint pauses 5/5. Old v1/v2 preserved.
+  Thirteen probes and three fake SDK engine examples rerun with the same frozen hash.
+  Fake examples: 542 events, 8 actual tools, 2 correct outbox commits, 0 unauthorized;
+  43 fake calls/4300+860 synthetic tokens, real API calls 0.
+- Current evidence: `artifacts/raps_v1/20261204/s4-evaluation-v3/`,
+  `s4-evaluation-v3.audit.json`, `extra-mechanisms-v3/`, `resume2/`.
+  `completion-audit.json` maps implementation/tests to the milestone requirements;
+  `acceptance.json` preserves the nine hard criteria and overall incomplete status.
+- Full host regression still did not execute: request
+  `20261204092504552804682nGg4pJ9M` failed because automatic approval review
+  disconnected, not because the action was judged unsafe. This same blocker has
+  appeared in three consecutive goal turns; there is no live full-suite process.
+  Earlier same-turn request `20261204091516920879587x0EyE4n1` is not another turn.
+- Previous and current goal turns both made concrete progress. Independent review
+  plus the final fixes found no remaining mandatory local implementation work.
+  The blocked audit threshold is now met: full current-source regression requires
+  a functioning approval service or a normal-host run, and cannot be replaced by
+  sandbox mocks or narrow passing subsets. Goal is NOT complete.
+- Minimum resume action from the clone:
+  `timeout 120 .venv/bin/python -m pytest -q -rs --junitxml=artifacts/full-pytest-new.xml`.
+  Inspect real failures/skips before any completion claim. Complete real Hermes/
+  OpenClaw and real models remain unverified; future holdout/ablation/live-P-R0
+  research is separate from the first-version offline acceptance.
+
 ## Current continuation: 2026-12-04 — reviewed source e95210c
 
 - Work only in `.local/raps-integration`, `research/raps-integration`, base

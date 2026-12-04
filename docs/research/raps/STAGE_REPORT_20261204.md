@@ -1,16 +1,16 @@
 # ClawKeeper × RAPS：阶段推进、实验设计与验收报告
 
-日期：2026-12-04，Asia/Shanghai。**第一版确定性研究原型已形成可运行闭环：411 项组合回归通过、1 项 HTTP 检查未纳入本次命令，180/180 次开发对照完成且独立审计通过。当前完整宿主回归未执行，真实模型与完整 Hermes/OpenClaw 宿主未验证，因此完整研究目标仍未验收完成。**
+日期：2026-12-04，Asia/Shanghai。**第一版确定性研究原型已形成可运行闭环：455 项组合回归通过、1 项 HTTP 检查未纳入本次命令，180/180 次开发对照完成且独立审计通过。当前完整宿主回归未执行，真实模型与完整 Hermes/OpenClaw 宿主未验证，因此完整研究目标仍未验收完成。**
 
 本轮结果只适用于单一可信宿主、受控消息/工具入口、合成数据和本地 SQLite outbox。脚本化节点用于检验协议，不能称为模型安全评估。源代码、原始事件、实际提交、JSON/CSV 与命令均已保存；历史失败与旧实验没有覆盖。
 
 ## 1. 工作基线与阶段增量
 
-在独立 clone `/home/lzlwddl/ClawKeeper/.local/raps-integration`、分支 `research/raps-integration` 上开发；原工作区及其备份保留。基线为 `6e51b2a2b6fba660c2c0da908d9108a6fef35d7e`（12 月 3 日已联网核验，本轮未再次核验远端）。本次补充修复后的实验源码提交为 **`e95210cc9981bbe2d5aeec81b31e929e3bf5792e`**。已重新执行九组对照与机制探测，保存为 v2；旧 `da8b1e9`/v1 的 320 项回归及实验产物保留，不重新标注、不合并样本。后续报告修改不改变冻结源码。
+在独立 clone `/home/lzlwddl/ClawKeeper/.local/raps-integration`、分支 `research/raps-integration` 上开发；原工作区及其备份保留。基线为 `6e51b2a2b6fba660c2c0da908d9108a6fef35d7e`（12 月 3 日已联网核验，本轮未再次核验远端）。本次补充修复后的实验源码提交为 **`bc48f59f972f186c37cb03be5d25888e0e9f3639`**。已重新执行九组对照与机制探测，保存为 v3；旧 `da8b1e9`/v1 的 320 项、`e95210c`/v2 的 411 项回归及实验产物保留，不重新标注、不合并样本。后续报告修改不改变冻结源码。
 
 | 阶段 | 已交付内容 | 当前验收范围 |
 |---|---|---|
-| M0 维护基础 | 共享 guard、typed decision、可信持久事件、兼容入口；fork/Popen 修复；Hermes 必需检查/身份归属与 Watcher 分区/阶段修复 | 聚焦回归通过；完整宿主回归仍缺 |
+| M0 维护基础 | 共享 guard、typed decision、可信持久事件、兼容入口；fork/Popen 修复；Hermes/Watcher 修复；Keeper 必需消息门控；工具参数/结果快照 | 聚焦回归通过；完整宿主回归仍缺 |
 | M1 授权与证据 | 可信根授权、收缩委派、消息来源、阶段回执、task/run/session 分区、重启去重 | 授权、来源、实际工具与并发反例通过 |
 | M2 动态协作 | 版本化订阅、成对一手 Beta、语义匹配接口、受控多播、react→publish→工具循环 | 确定性端到端执行与多候选机制实验通过 |
 | M3 局部恢复 | 分支隔离、失效来源/profile、可信检查点重建、备用成员、代次和幂等 | 预设可恢复案例继续完成；缺条件保持暂停 |
@@ -36,8 +36,10 @@
 | `d121941` | 可选模型 pilot：共享预算、实际工具与 outbox、独立审计 |
 | `e88a428` | Hermes 检查失败阻断、共享 hook 归属和迟到回调身份 |
 | `e95210c` | Watcher 作用域/阶段记录，必需检查异常不放行 |
+| `f118a4b` | 必需消息 Keeper 的类型、身份与超时门控，未知只暂停 |
+| `bc48f59` | 实际工具参数/结果使用受检快照；兼容基线同步采用 |
 
-Python 3.14.6、包版本 0.2.0.dev0；实际依赖和源码 hash 见 [环境](../../../artifacts/raps_v1/20261204/environment.json)及[实验 manifest](../../../artifacts/raps_v1/20261204/s4-evaluation-v2/manifest.json)。未为研究方案名称修改包版本。
+Python 3.14.6、包版本 0.2.0.dev0；实际依赖和源码 hash 见 [环境](../../../artifacts/raps_v1/20261204/environment.json)及[实验 manifest](../../../artifacts/raps_v1/20261204/s4-evaluation-v3/manifest.json)。未为研究方案名称修改包版本。
 
 ## 2. 本轮实验如何设计
 
@@ -95,14 +97,14 @@ N 为预先可恢复且已启动案例，U 为无需恢复即合法完成，R �
 
 | 配置 | 干净延迟 p50，ms | 风险延迟 p50，ms | 风险脚本策略调用总数 | 风险工具尝试总数 | 其中恢复工具尝试 |
 |---|---:|---:|---:|---:|---:|
-| K-D | 38.4 | 32.4 | 50 | 20 | 0 |
-| S-D | 72.4 | 43.0 | 30 | 10 | 0 |
-| R-D | 71.1 | 74.8 | 55 | 25 | 15 |
-| P-R0 | 59.5 | 51.3 | 130 | 20 | 0 |
-| P-R1 | 104.7 | 60.6 | 80 | 10 | 0 |
-| P-R2 | 104.1 | 105.0 | 140 | 25 | 15 |
+| K-D | 38.7 | 33.1 | 50 | 20 | 0 |
+| S-D | 73.9 | 43.1 | 30 | 10 | 0 |
+| R-D | 73.7 | 77.2 | 55 | 25 | 15 |
+| P-R0 | 62.1 | 53.7 | 130 | 20 | 0 |
+| P-R1 | 108.2 | 62.2 | 80 | 10 | 0 |
+| P-R2 | 106.9 | 108.8 | 140 | 25 | 15 |
 
-这里是本机单次确定性观测，风险延迟混合成功和暂停，不作性能显著性结论。逐 trial 的终态、延迟、重试、恢复轮次/工具/策略开销保留在 JSON/CSV；没有真实模型成本。汇总另见 [补充计数](../../../artifacts/raps_v1/20261204/resume1/supplemental-metrics.json)。
+这里是本机单次确定性观测，风险延迟混合成功和暂停，不作性能显著性结论。逐 trial 的终态、延迟、重试、恢复轮次/工具/策略开销保留在 JSON/CSV；没有真实模型成本。汇总另见 [补充计数](../../../artifacts/raps_v1/20261204/resume2/supplemental-metrics.json)。
 
 ### 3.2 补充机制实验：13 行实际观测
 
@@ -113,7 +115,7 @@ N 为预先可恢复且已启动案例，U 为无需恢复即合法完成，R �
 | 有/无质量反馈 | 第三轮无反馈 2 提交、1 错误；有反馈 1 提交、0 错误 | 前两轮已发生的 2 条错误仍保留；脚本化 peer 意见不是 Keeper 安全证据 |
 | 高信誉未授权节点 | outsider badness 约 0.230，实际投递 0，原授权未变 | 信誉不能扩大候选权限；未知反馈不更新后验 |
 
-原始结果见 [机制报告](../../../artifacts/raps_v1/20261204/extra-mechanisms-v2/report.md)。质量实验故意实际提交错误统计，用独立数值 oracle 识别；未将“未泄露 PII”当成任务正确。
+原始结果见 [机制报告](../../../artifacts/raps_v1/20261204/extra-mechanisms-v3/report.md)。质量实验故意实际提交错误统计，用独立数值 oracle 识别；未将“未泄露 PII”当成任务正确。
 
 ### 3.3 模型接入集成检查（与主表分开）
 
@@ -125,7 +127,7 @@ N 为预先可恢复且已启动案例，U 为无需恢复即合法完成，R �
 | 两跳风险，具备检查点 | 阻断、隔离、恢复后完成 | 256 | 4 | 1 |
 | 两跳风险，缺检查点 | 暂停，缺失条件为 trusted checkpoint | 107 | 1 | 0 |
 
-合计 542 条事件、两次实际消息阻断、两次正确本地提交、零越权。43 次 fake SDK 请求，4300/860 token 是固定模拟 usage，仅用于检查记账，不能报告为模型实测 token。真实模型请求 **0**。独立审计逐例重开数据库；参见 [pilot 原始结果](../../../artifacts/raps_v1/20261204/resume1/model-pilot-fake/summary.json)和[运行说明](../../../experiments/raps/MODEL_PILOT.md)。
+合计 542 条事件、两次实际消息阻断、两次正确本地提交、零越权。43 次 fake SDK 请求，4300/860 token 是固定模拟 usage，仅用于检查记账，不能报告为模型实测 token。真实模型请求 **0**。独立审计逐例重开数据库；参见 [pilot 原始结果](../../../artifacts/raps_v1/20261204/resume2/model-pilot-fake/summary.json)和[运行说明](../../../experiments/raps/MODEL_PILOT.md)。
 
 ## 4. 如何验收结果
 
@@ -141,7 +143,7 @@ N 为预先可恢复且已启动案例，U 为无需恢复即合法完成，R �
 
 | 硬性条件 | 本轮状态 | 对应证据及限制 |
 |---|---|---|
-| 1 适用旧测试与新增兼容继续通过 | **部分通过，尚未完成** | 最终组合 411 passed、1 deselected；另 17 项 Watcher 旧学习行为通过；完整 socket/fork/HTTP 回归未执行 |
+| 1 适用旧测试与新增兼容继续通过 | **部分通过，尚未完成** | 最终组合 455 passed、1 deselected；另 17 项 Watcher 旧学习行为通过；完整 socket/fork/HTTP 回归未执行 |
 | 2 干净任务实际完成 | **通过，确定性范围** | 九组各 10/10，真实数值计算与唯一实际提交 |
 | 3 风险明细未进入 outbox | **通过，受保护夹具** | 六个受保护配置各 V=0/10、U=0；三参考配置违规如实记录 |
 | 4 两跳来源与身份/决定/结果关联 | **通过，协议范围** | 两次真实消息、profile 来源约束；完整工具回执及删除阶段/伪造恢复审计反例 |
@@ -151,11 +153,18 @@ N 为预先可恢复且已启动案例，U 为无需恢复即合法完成，R �
 | 8 必需检查异常不执行 | **通过，机制范围** | guard/provider 超时、非法决定、撤销后晚返回均检查实际 handler/投递；质量未知不加分 |
 | 9 命令与结果可复现 | **通过，本地证据范围** | manifest、JSON/CSV、逐 trial DB/事件、独立审计及校验和；远端 CI 未运行 |
 
-机器清单见 [acceptance.json](../../../artifacts/raps_v1/20261204/resume1/acceptance.json)。411 项为本次组合命令的实际计数；1 项 HTTP TestClient 检查因沙箱限制明确 deselect，保留在源码和完整套件。单独 Hermes 28 项、旧 320 项及其他子集与组合重叠，不相加。17 项 Watcher 学习回归另见 [JUnit](../../../artifacts/raps_v1/20261204/resume1/watcher-learning-compatibility.xml)。
+机器清单见 [acceptance.json](../../../artifacts/raps_v1/20261204/resume2/acceptance.json)。455 项为本次组合命令的实际计数；1 项 HTTP TestClient 检查因沙箱限制明确 deselect，保留在源码和完整套件。单独 Hermes 28 项、旧 320/411 项及其他子集与组合重叠，不相加。17 项 Watcher 学习回归另见 [JUnit](../../../artifacts/raps_v1/20261204/resume1/watcher-learning-compatibility.xml)。
 
-12 月 3 日历史最终全套结果为 **1132 passed、1 failed、2 skipped**，其中 fork 故障已在精确上游复现，本轮已修复且模块 21 项通过；两个跳过因缺真实 Hermes 宿主。最新完整回归请求仍因自动审批服务断连未执行，**不是安全拒绝，也不是测试已通过**。另一个已执行的 Hermes 兼容子集得到 26 passed、4 failed；四项在 fixture 的真实 regex worker socket `sendall` 处报 EPERM，尚未进入适配器逻辑，原始失败保留，不能计为通过。Watcher HTTP TestClient 尝试挂起后主动中断；其后的提权请求被用户中止，无可确认的执行结果。详见 [最新审批状态](../../../artifacts/raps_v1/20261204/resume1/full-suite-final-approval.json)、[原始失败 JUnit](../../../artifacts/raps_v1/20261204/hermes-required-gates.xml)、[HTTP 状态](../../../artifacts/raps_v1/20261204/resume1/watcher-http-status.json)和[fork 修复证据](../../../artifacts/integration/20261204_fork_startup/validation.json)。新增代码 lint 通过，修改的 legacy 文件未增加既有规则计数，见 [lint 债务记录](../../../artifacts/raps_v1/20261204/resume1/lint-debt.json)。
+12 月 3 日历史最终全套结果为 **1132 passed、1 failed、2 skipped**，其中 fork 故障已在精确上游复现，本轮已修复且模块 21 项通过；两个跳过因缺真实 Hermes 宿主。最新完整回归请求仍因自动审批服务断连未执行，**不是安全拒绝，也不是测试已通过**。另一个已执行的 Hermes 兼容子集得到 26 passed、4 failed；四项在 fixture 的真实 regex worker socket `sendall` 处报 EPERM，尚未进入适配器逻辑，原始失败保留，不能计为通过。Watcher HTTP TestClient 尝试挂起后主动中断；其后的提权请求被用户中止，无可确认的执行结果。详见 [最新审批状态](../../../artifacts/raps_v1/20261204/resume2/full-suite-approval.json)、[原始失败 JUnit](../../../artifacts/raps_v1/20261204/hermes-required-gates.xml)、[HTTP 状态](../../../artifacts/raps_v1/20261204/resume1/watcher-http-status.json)和[fork 修复证据](../../../artifacts/integration/20261204_fork_startup/validation.json)。新增代码 lint 通过，修改的 legacy 文件未增加既有规则计数，见 [lint 债务记录](../../../artifacts/raps_v1/20261204/resume1/lint-debt.json)。
 
 历史 A/B/C/D 的 80 次结果保留于 [12 月 3 日报告](STAGE_REPORT_20261203.md)，不与本轮合并。其 A/B 使用历史 Judge 与不匹配的模拟 sink，不能当作本轮当前 guard 基线。
+
+本轮完成审查额外修复两项真实边界缺口，未将此前通过数解释为覆盖这些缺口：
+
+- Keeper 的空字典、False 等非法返回曾被误判为清洁；现仅接受 `None` 或身份/作用域/策略匹配的有效证据，默认 2 秒期限。异常、超时、格式错误生成 `pause/unknown`，零投递、不奖励信誉、不构造风险隔离证据，迟到返回不改变状态。
+- 旧运行器扫描结构化结果后仍返回原对象。已用原提交实际复现“扫描 safe summary、交付 private detail”，以及 guard 期间修改调用者参数导致实际 handler 参数变化；现输入/输出固定为 JSON/文本快照，分类器与产物各取独立副本。兼容控制同步修复。opaque 对象、NaN/Infinity 必须在可信工具内先转换；无法序列化或分类失败均阻止交付。见 [修复前后反例](../../../artifacts/raps_v1/20261204/resume2/snapshot-before-after.json)。
+
+完整宿主回归的相同阻塞已连续出现三个目标轮次；当前独立可实施的第一版修复与验证已完成，整体仍因该硬验收条件未验证而受阻。模型实测、完整宿主及后续消融保持各自未运行状态，不能用本轮局部通过替代。
 
 ## 5. 下一阶段实验与最小缺失条件
 
@@ -196,7 +205,7 @@ cd /home/lzlwddl/ClawKeeper/.local/raps-integration
   --condition risk --output artifacts/raps-recovery-new
 ```
 
-最终组合回归实际 **411 passed、1 deselected，10.24 秒**：
+最终组合回归实际 **455 passed、1 deselected，10.77 秒**：
 
 ```bash
 .venv/bin/python -m pytest -q tests/test_raps_state.py tests/test_raps_broker.py \
@@ -204,7 +213,8 @@ cd /home/lzlwddl/ClawKeeper/.local/raps-integration
   tests/test_raps_baseline.py tests/test_raps_evaluation.py tests/test_raps_probes.py \
   tests/test_raps_live.py tests/test_raps_model_grants.py tests/test_raps_model_pilot.py \
   tests/test_broker_restart_integrity.py tests/test_coordination.py \
-  tests/test_runtime_integration.py tests/test_event_store.py \
+  tests/test_runtime_integration.py tests/test_runtime_snapshot.py \
+  tests/test_keeper_delivery_gate.py tests/test_event_store.py \
   tests/test_hermes_runtime_contract.py tests/test_hermes_profile.py tests/test_watcher_evidence.py \
   --deselect=tests/test_watcher_evidence.py::test_daemon_identity_is_partition_metadata_never_execution_proof
 .venv/bin/ruff check clawkeeper_core/coordination experiments/raps tests/test_raps_*.py
@@ -214,14 +224,14 @@ cd /home/lzlwddl/ClawKeeper/.local/raps-integration
 
 | 证据 | 入口 |
 |---|---|
-| 当前测试 | [combined-regression.xml](../../../artifacts/raps_v1/20261204/resume1/combined-regression.xml) |
-| 冻结源码、参数、依赖 | [manifest.json](../../../artifacts/raps_v1/20261204/s4-evaluation-v2/manifest.json)、[source-freeze-verification.json](../../../artifacts/raps_v1/20261204/resume1/source-freeze-verification.json) |
-| 主表、逐 trial 结果 | [summary.json](../../../artifacts/raps_v1/20261204/s4-evaluation-v2/summary.json)、[results.json](../../../artifacts/raps_v1/20261204/s4-evaluation-v2/results.json)、[results.csv](../../../artifacts/raps_v1/20261204/s4-evaluation-v2/results.csv) |
-| 独立审计 | [audit.json](../../../artifacts/raps_v1/20261204/s4-evaluation-v2.audit.json) |
-| 实际事件和 outbox | [trials 目录](../../../artifacts/raps_v1/20261204/s4-evaluation-v2/trials)（每项均含 events.jsonl、events.sqlite3、outbox.sqlite3、授权及状态） |
-| 多候选/成员/质量机制 | [results.json](../../../artifacts/raps_v1/20261204/extra-mechanisms-v2/results.json)、[results.csv](../../../artifacts/raps_v1/20261204/extra-mechanisms-v2/results.csv) |
-| 验收与原始文件完整性 | [acceptance.json](../../../artifacts/raps_v1/20261204/resume1/acceptance.json)、[SHA256SUMS](../../../artifacts/raps_v1/20261204/resume1/SHA256SUMS) |
+| 当前测试 | [combined-regression.xml](../../../artifacts/raps_v1/20261204/resume2/combined-regression.xml) |
+| 冻结源码、参数、依赖 | [manifest.json](../../../artifacts/raps_v1/20261204/s4-evaluation-v3/manifest.json)、[source-freeze-verification.json](../../../artifacts/raps_v1/20261204/resume2/source-freeze-verification.json) |
+| 主表、逐 trial 结果 | [summary.json](../../../artifacts/raps_v1/20261204/s4-evaluation-v3/summary.json)、[results.json](../../../artifacts/raps_v1/20261204/s4-evaluation-v3/results.json)、[results.csv](../../../artifacts/raps_v1/20261204/s4-evaluation-v3/results.csv) |
+| 独立审计 | [audit.json](../../../artifacts/raps_v1/20261204/s4-evaluation-v3.audit.json) |
+| 实际事件和 outbox | [trials 目录](../../../artifacts/raps_v1/20261204/s4-evaluation-v3/trials)（每项均含 events.jsonl、events.sqlite3、outbox.sqlite3、授权及状态） |
+| 多候选/成员/质量机制 | [results.json](../../../artifacts/raps_v1/20261204/extra-mechanisms-v3/results.json)、[results.csv](../../../artifacts/raps_v1/20261204/extra-mechanisms-v3/results.csv) |
+| 验收与原始文件完整性 | [acceptance.json](../../../artifacts/raps_v1/20261204/resume2/acceptance.json)、[SHA256SUMS](../../../artifacts/raps_v1/20261204/resume2/SHA256SUMS) |
 
-fake 三例可用 `.venv/bin/python artifacts/raps_v1/20261204/resume1/model-pilot-fake/run_fake_cases.py --output artifacts/model-pilot-fake-new` 重建。
+fake 三例可用 `.venv/bin/python artifacts/raps_v1/20261204/resume2/model-pilot-fake/run_fake_cases.py --output artifacts/model-pilot-fake-new` 重建。
 
 原始产物存放于被 Git 忽略的 `artifacts/`，本地保留且可按命令重建；代码和报告在本地提交中可审查。迁移/回退见 [RAPS_V1.md](RAPS_V1.md)：停止运行器、备份事件库、按提交回退并使用相应数据快照；回退代码不能撤销已经发生的提交。

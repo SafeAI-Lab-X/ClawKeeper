@@ -8,6 +8,7 @@ import math
 from collections import deque
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
+from types import MappingProxyType
 from typing import Any
 from uuid import uuid4
 
@@ -70,6 +71,10 @@ class RapsEngine:
     The host grants remote model data access explicitly. The queue cannot be
     restored from redacted telemetry: a restart needs trusted context rebuilding.
     Tool replay is not automatic, and budgets survive a context reset.
+
+    ``model_grants`` binds separate model-only grants to exact scope/agent pairs;
+    the original task grant remains independently required. ``None`` preserves
+    the existing requirement for model permission in the original task grant.
     """
 
     def __init__(
@@ -79,6 +84,7 @@ class RapsEngine:
         policy_timeout_s: float = 10.0, use_reactive: bool = True,
         use_watchdog: bool = True, allow_model_data: bool = False,
         model_recipient_id: str | None = None,
+        model_grants: Mapping[tuple[RapsScope, str], str] | None = None,
         output_guards: list[GuardCallable] | None = None,
     ):
         if runner.broker is not broker.broker:
@@ -94,6 +100,14 @@ class RapsEngine:
         self.use_reactive, self.use_watchdog = use_reactive, use_watchdog
         self.allow_model_data = allow_model_data
         self.model_recipient_id = model_recipient_id
+        if model_grants is not None:
+            model_grants = dict(model_grants)
+            if any(not isinstance(key, tuple) or len(key) != 2  # noqa: PLR2004 -- (scope, agent) pair
+                   or not isinstance(key[0], RapsScope) or not isinstance(key[1], str) or not key[1].strip()
+                   or not isinstance(grant_id, str) or not grant_id.strip()
+                   for key, grant_id in model_grants.items()):
+                raise ValueError("model grants require exact (scope, agent) keys and grant ids")
+        self.model_grants = None if model_grants is None else MappingProxyType(model_grants)
         self.output_guards = [return_content_scan_guard, credential_redact_guard, *(output_guards or [])]
         self.turns = self.tool_calls = self.model_calls = 0
         self.events: list[ExecutionEvent] = []
@@ -221,6 +235,7 @@ class RapsEngine:
     def _call(self, work: _Work, context: NodeContext, operation: str, *args: Any) -> Any:
         provider = self.providers[work.agent_id]
         node = self.broker.broker.agents.get(work.agent_id)
+        model_grants, model_recipient = self.model_grants, self.model_recipient_id
 
         def validate_dispatch():
             state = self._contexts[(work.scope, work.agent_id)]
@@ -232,29 +247,39 @@ class RapsEngine:
                     or work.scope in self.paused_scopes):
                 raise AuthorizationError("policy dispatch snapshot is stale")
             if not getattr(provider, "is_remote", True):
-                return
+                return {}
             if not self.allow_model_data or not self.model_recipient_id:
                 raise AuthorizationError("remote model data access is not authorized by the host")
+            if self.model_grants is not model_grants or self.model_recipient_id != model_recipient:
+                raise AuthorizationError("model authorization binding changed during the call")
             labels = self.broker.source_labels(
                 work.scope, messages=tuple(state.message_ids), artifacts=tuple(state.artifact_refs),
             ) | state.profile_labels
-            self.broker.broker.ledger.require(
-                node.grant_for(work.scope.task_id), task_id=work.scope.task_id,
-                subject_id=work.agent_id, action="model", recipient=self.model_recipient_id,
+            model_grant_id = (node.grant_for(work.scope.task_id) if model_grants is None
+                              else model_grants.get((work.scope, work.agent_id)))
+            if model_grant_id is None:
+                raise AuthorizationError("no model grant is bound to this scope and agent")
+            model_grant = self.broker.broker.ledger.require(
+                model_grant_id, task_id=work.scope.task_id,
+                subject_id=work.agent_id, action="model", recipient=model_recipient,
                 data_labels=labels,
             )
+            if model_grants is not None and (model_grant.actions != frozenset({"model"})
+                    or model_grant.tools or model_grant.recipients != frozenset({model_recipient})):
+                raise AuthorizationError("dedicated model grant must authorize only this model recipient")
+            return {"model_grant_id": model_grant_id, "model_recipient_id": model_recipient}
 
         def dispatch():
             with self.broker.broker._lock, self.broker.broker.ledger.locked(), self.broker.subscriptions.locked():
                 validate_dispatch()
             return getattr(provider, operation)(context, *args)
 
-        validate_dispatch()
+        model_metadata = validate_dispatch()
         if self.model_calls >= self.max_model_calls:
             raise ProviderProtocolError("model call budget exhausted")
-        proposal = self._event(work, ExecutionPhase.PROPOSED, operation)
+        proposal = self._event(work, ExecutionPhase.PROPOSED, operation, **model_metadata)
         self.model_calls += 1  # Reserve attempts, including timeouts and invalid responses.
-        self._event(work, ExecutionPhase.STARTED, operation, parents=(proposal.event_id,))
+        self._event(work, ExecutionPhase.STARTED, operation, parents=(proposal.event_id,), **model_metadata)
         try:
             result = bounded_policy_call(
                 dispatch, timeout_s=self.policy_timeout_s,
@@ -262,9 +287,9 @@ class RapsEngine:
             validate_dispatch()
         except Exception as exc:
             self._event(work, ExecutionPhase.FAILED, operation, parents=(proposal.event_id,),
-                        error_type=type(exc).__name__)
+                        error_type=type(exc).__name__, **model_metadata)
             raise
-        self._event(work, ExecutionPhase.COMPLETED, operation, parents=(proposal.event_id,))
+        self._event(work, ExecutionPhase.COMPLETED, operation, parents=(proposal.event_id,), **model_metadata)
         return result
 
     def _scan(self, work: _Work, state: _Context, content: str, operation: str) -> str:

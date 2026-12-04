@@ -74,7 +74,8 @@ def test_real_collector_learning_threshold(monkeypatch, caplog, decision, confid
     "guard_result,kind",
     [
         ({"block": False, "reason": "risk hint"}, "finding"),
-        ({"block": False, "outcome": "ask"}, "finding"),
+        # Shared guard validation rejects inconsistent block/outcome pairs.
+        ({"block": False, "outcome": "ask"}, "error"),
         ({"block": True, "severity": "critical"}, "block"),
         ({"block": False, "error": "failed"}, "error"),
         ([], "error"),

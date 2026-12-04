@@ -17,7 +17,7 @@ import logging
 import math
 import os
 import time
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
@@ -51,14 +51,20 @@ def _broadcast(event: dict) -> None:
 
 
 class EvaluateRequest(BaseModel):
+    """Proposal metadata is for partitioning, not authenticated host identity."""
+
     session_id: str
     tool_name: str
     args: dict[str, Any] | None = None
     stated_intent: str | None = None
+    task_id: str | None = None
+    run_id: str | None = None
+    agent_id: str | None = None
+    tool_call_id: str | None = None
 
 
 class EvaluateResponse(BaseModel):
-    decision: str = Field(description="allow | ask | deny")
+    decision: Literal["allow", "ask", "deny"] = Field(description="allow | ask | deny")
     reason: str
     severity: str
     signals: list[str]
@@ -72,6 +78,14 @@ class EvaluateResponse(BaseModel):
 class IntentRequest(BaseModel):
     session_id: str
     intent: str
+    task_id: str | None = None
+    run_id: str | None = None
+    agent_id: str | None = None
+
+
+def _scope(req: EvaluateRequest | IntentRequest) -> dict[str, str]:
+    return {key: value for key in ("task_id", "run_id", "agent_id", "tool_call_id")
+            if (value := getattr(req, key, None)) is not None}
 
 
 def _listed_rule(c: PatternCandidate) -> dict:
@@ -128,8 +142,9 @@ def build_app(watcher: Watcher | None = None) -> FastAPI:  # noqa: PLR0915 -- ro
 
     @app.post("/watcher/intent")
     def remember_intent(req: IntentRequest):
-        app.state.watcher.remember_intent(req.session_id, req.intent)
-        _broadcast({"type": "intent", "ts": int(time.time()), "session_id": req.session_id, "intent": req.intent})
+        app.state.watcher.remember_intent(req.session_id, req.intent, **_scope(req))
+        _broadcast({"type": "intent", "ts": int(time.time()), "session_id": req.session_id,
+                    "intent": req.intent, **_scope(req)})
         return {"ok": True}
 
     @app.post("/watcher/evaluate", response_model=EvaluateResponse)
@@ -140,6 +155,7 @@ def build_app(watcher: Watcher | None = None) -> FastAPI:  # noqa: PLR0915 -- ro
                 tool_name=req.tool_name,
                 args=req.args,
                 stated_intent=req.stated_intent,
+                **_scope(req),
             )
         except Exception as e:
             raise HTTPException(status_code=500, detail="watcher evaluation failed") from e
@@ -158,6 +174,8 @@ def build_app(watcher: Watcher | None = None) -> FastAPI:  # noqa: PLR0915 -- ro
             "type": "eval",
             "ts": int(time.time()),
             "session_id": req.session_id,
+            **_scope(req),
+            "phase": "proposed",
             "tool_name": req.tool_name,
             "command": str((req.args or {}).get("command", str(req.args or "")[:300])),
             "decision": d.decision,
@@ -175,16 +193,7 @@ def build_app(watcher: Watcher | None = None) -> FastAPI:  # noqa: PLR0915 -- ro
     @app.get("/watcher/sessions")
     def list_sessions():
         w: Watcher = app.state.watcher
-        return {
-            "sessions": [
-                {
-                    "id": sid,
-                    "calls": len(calls),
-                    "intent": w.history.stated_intent(sid)[:200],
-                }
-                for sid, calls in getattr(w.history, "_calls", {}).items()
-            ]
-        }
+        return {"sessions": w.history.sessions()}
 
 
     @app.get("/", response_class=HTMLResponse)

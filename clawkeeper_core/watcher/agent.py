@@ -20,7 +20,6 @@ import os
 import re
 import time
 from dataclasses import asdict, dataclass
-from typing import Any
 
 # UA patch for api.scode.chat — applied at import so smolagents' inner
 # openai client respects it. Idempotent if already patched.
@@ -153,20 +152,36 @@ def _maybe_learn(tool_name: str, args: dict | None, final: dict, model) -> None:
 class Watcher:
     """LLM-driven safety supervisor. One instance per daemon."""
 
-    def __init__(self, *, model=None, history=None, fail_safe: str = "ask"):
+    def __init__(self, *, model=None, history=None, fail_safe: str = "ask", guard_timeout_s: float = 2.0):
         self.model = model if model is not None else _make_default_model()
         self.history = history if history is not None else HISTORY
         # When the LLM call fails / output is unparseable, we fall back to
         # this decision. "ask" is the most conservative useful default —
         # surfacing to the operator rather than silently denying valid work
         # or silently allowing potential exfil.
-        self.fail_safe = fail_safe
+        self.fail_safe = fail_safe if fail_safe in {"ask", "deny"} else "ask"
+        if not math.isfinite(guard_timeout_s) or guard_timeout_s <= 0:
+            raise ValueError("guard_timeout_s must be finite and positive")
+        self.guard_timeout_s = guard_timeout_s
 
-    def remember_intent(self, session_id: str, intent: str) -> None:
-        self.history.set_intent(session_id, intent)
+    def remember_intent(
+        self, session_id: str, intent: str, *, task_id: str | None = None,
+        run_id: str | None = None, agent_id: str | None = None,
+    ) -> None:
+        self.history.set_intent(session_id, intent, task_id=task_id, run_id=run_id, agent_id=agent_id)
 
     def remember_call(self, session_id: str, tool_name: str, args: dict | None) -> None:
         self.history.remember_call(session_id, tool_name, args)
+
+    def record_execution(
+        self, session_id: str, tool_name: str, *, phase: str, tool_call_id: str,
+        task_id: str, run_id: str, agent_id: str, result_ref: str | None = None,
+    ) -> bool:
+        """Receive a local host observation; do not pass through agent metadata."""
+        return self.history.record_execution(
+            session_id, tool_name, phase=phase, tool_call_id=tool_call_id,
+            task_id=task_id, run_id=run_id, agent_id=agent_id, result_ref=result_ref,
+        )
 
     def evaluate(
         self,
@@ -175,6 +190,10 @@ class Watcher:
         tool_name: str,
         args: dict | None,
         stated_intent: str | None = None,
+        task_id: str | None = None,
+        run_id: str | None = None,
+        agent_id: str | None = None,
+        tool_call_id: str | None = None,
     ) -> WatcherDecision:
         """Evaluate one proposed tool call.
 
@@ -184,17 +203,21 @@ class Watcher:
         session_id="ephemeral-...")`.
         """
         t0 = time.perf_counter()
+        scope = {"task_id": task_id, "run_id": run_id, "agent_id": agent_id}
 
         if stated_intent:
-            self.history.set_intent(session_id, stated_intent)
+            self.history.set_intent(session_id, stated_intent, **scope)
 
         # 1) Gather deterministic findings
-        det = gather_deterministic_findings(tool_name=tool_name, args=args)
+        det = gather_deterministic_findings(
+            tool_name=tool_name, args=args, timeout_s=self.guard_timeout_s,
+            session_id=session_id, tool_call_id=tool_call_id, **scope,
+        )
 
         # 2) Build prompt
         user_block = render_evaluation_prompt(
-            stated_intent=self.history.stated_intent(session_id),
-            recent_calls=self.history.recent_calls(session_id, n=10),
+            stated_intent=self.history.stated_intent(session_id, **scope),
+            recent_calls=self.history.recent_calls(session_id, n=10, **scope),
             proposed_call={"tool_name": tool_name, "command": (args or {}).get("command", str(args)[:1500])},
             deterministic_findings=det,
         )
@@ -214,7 +237,9 @@ class Watcher:
             proposal = None
             raw_text = f"<<LLM call failed: {e!r}>>"
 
-        if not isinstance(proposal, dict) or proposal.get("decision") not in {"allow", "ask", "deny"}:
+        if (not isinstance(proposal, dict)
+                or not isinstance(proposal.get("decision"), str)
+                or proposal["decision"] not in {"allow", "ask", "deny"}):
             proposal = {
                 "decision": self.fail_safe,
                 "reason": (
@@ -248,7 +273,8 @@ class Watcher:
             skip_reason = "low_or_invalid_confidence"
         else:
             skip_reason = ""
-        context = {"session_id": session_id, "tool_name": tool_name,
+        context = {"session_id": session_id, "tool_name": tool_name, **scope,
+                   "tool_call_id": tool_call_id,
                    "rules_version": current_snapshot().version,
                    "guard_sources": [f.get("source", "?") for f in det]}
         if skip_reason:
@@ -262,7 +288,11 @@ class Watcher:
                 audit("failed", level=logging.WARNING, skip_reason="learning_failed", **context)
 
         # 5) Remember this call AFTER deciding (so the next call sees it as recent)
-        self.history.remember_call(session_id, tool_name, args)
+        self.history.remember_call(
+            session_id, tool_name, args, decision=final["decision"],
+            phase="denied" if final["decision"] == "deny" else "proposed",
+            tool_call_id=tool_call_id, **scope,
+        )
 
         latency_ms = int((time.perf_counter() - t0) * 1000)
         return WatcherDecision(

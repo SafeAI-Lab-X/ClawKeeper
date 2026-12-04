@@ -13,7 +13,8 @@ Override rules (strictest wins):
      AND the Watcher proposed `allow`, override to `ask` (defer to
      human) — not `deny`, because the LLM might be right that the guard
      is a false positive in this context.
-  3. Otherwise pass the Watcher's decision through unchanged.
+  3. Missing/failed deterministic checks cannot be overridden to allow.
+  4. Otherwise pass the Watcher's decision through unchanged.
 
 The override always carries the reason of the highest-severity finding
 that triggered it, so the audit trail explains *why* the LLM proposal
@@ -22,7 +23,7 @@ was vetoed.
 
 from __future__ import annotations
 
-from typing import Any
+from clawkeeper_core.watcher.tools import classify_finding
 
 _SEV_RANK: dict[str, int] = {
     "low": 0,
@@ -38,7 +39,7 @@ def _max_severity_block(findings: list[dict]) -> tuple[dict | None, str]:
     best: dict | None = None
     best_rank = -1
     for f in findings or []:
-        if not f.get("block"):
+        if not isinstance(f, dict) or not f.get("block"):
             continue
         rank = _SEV_RANK.get(str(f.get("severity", "")).lower(), 0)
         if rank > best_rank:
@@ -101,6 +102,18 @@ def apply_post_filter(
             "_watcher_proposal": watcher_proposal,
         }
 
-    # Rule 3: pass through
+    # An observational/error finding can lack block=True. It is still unknown,
+    # not evidence that a required check succeeded.
+    if proposal.get("decision") == "allow" and any(
+        classify_finding(f) == "error" for f in deterministic_findings
+    ):
+        return {
+            **proposal, "decision": "ask", "severity": "high",
+            "reason": "A deterministic safety check failed; operator review is required.",
+            "signals": (proposal.get("signals") or []) + ["guard_error"],
+            "post_filter_overrode": True, "post_filter_reason": "guard evaluation failed",
+        }
+
+    # Rule 4: pass through
     proposal["post_filter_overrode"] = False
     return proposal

@@ -45,7 +45,9 @@ class WatcherClient:
         self.timeout_s = timeout_s
         # If the daemon is down or times out, return this decision so the host
         # has something to act on. "ask" surfaces to operator; "deny" is the
-        # paranoid choice; "allow" is unsafe and not recommended.
+        # stricter choice. Explicit "allow" is a legacy opt-out for observation
+        # only; protected adapters must use ask/deny. Malformed responses never
+        # use this opt-out and always pause.
         if on_unavailable not in {"allow", "ask", "deny"}:
             on_unavailable = "ask"
         self.on_unavailable = on_unavailable
@@ -127,11 +129,17 @@ class WatcherClient:
         except Exception as e:
             return {"status": "unreachable", "error": repr(e)}
 
-    def remember_intent(self, session_id: str, intent: str) -> bool:
+    def remember_intent(
+        self, session_id: str, intent: str, *, task_id: str | None = None,
+        run_id: str | None = None, agent_id: str | None = None,
+    ) -> bool:
+        scope = {key: value for key, value in (
+            ("task_id", task_id), ("run_id", run_id), ("agent_id", agent_id),
+        ) if value is not None}
         try:
             r = self._client.post(
                 f"{self.base_url}/watcher/intent",
-                json={"session_id": session_id, "intent": intent},
+                json={"session_id": session_id, "intent": intent, **scope},
             )
             r.raise_for_status()
             return True
@@ -145,8 +153,20 @@ class WatcherClient:
         tool_name: str,
         args: dict | None,
         stated_intent: str | None = None,
+        task_id: str | None = None,
+        run_id: str | None = None,
+        agent_id: str | None = None,
+        tool_call_id: str | None = None,
     ) -> dict:
-        """POST /watcher/evaluate. On failure, return a fail-safe decision dict."""
+        """POST a proposal, with optional correlation metadata (not credentials).
+
+        Malformed responses always pause. ``on_unavailable=allow`` preserves
+        the explicit legacy transport-failure opt-out for observational use.
+        """
+        scope = {key: value for key, value in (
+            ("task_id", task_id), ("run_id", run_id), ("agent_id", agent_id),
+            ("tool_call_id", tool_call_id),
+        ) if value is not None}
         try:
             r = self._client.post(
                 f"{self.base_url}/watcher/evaluate",
@@ -155,22 +175,33 @@ class WatcherClient:
                     "tool_name": tool_name,
                     "args": args or {},
                     "stated_intent": stated_intent,
+                    **scope,
                 },
             )
             r.raise_for_status()
-            return r.json()
-        except (httpx.HTTPError, json.JSONDecodeError) as e:
-            return {
-                "decision": self.on_unavailable,
-                "reason": (
-                    f"Watcher daemon unreachable or returned malformed response — "
-                    f"failing to '{self.on_unavailable}'. error={e!r}"
-                ),
-                "severity": "high",
-                "signals": ["watcher_unreachable"],
-                "confidence": 0.0,
-                "post_filter_overrode": False,
-                "watcher_latency_ms": 0,
-                "deterministic_findings": [],
-                "raw_watcher_proposal": {},
-            }
+        except httpx.HTTPError as exc:
+            return self._failure(self.on_unavailable, "watcher_unreachable", exc)
+        try:
+            payload = r.json()
+            if (not isinstance(payload, dict)
+                    or not isinstance(payload.get("decision"), str)
+                    or payload["decision"] not in {"allow", "ask", "deny"}
+                    or payload.get("error")):
+                raise ValueError("missing or invalid Watcher decision")
+            return payload
+        except Exception as exc:
+            return self._failure("ask", "watcher_invalid_response", exc)
+
+    @staticmethod
+    def _failure(decision: str, signal: str, exc: Exception) -> dict:
+        return {
+            "decision": decision,
+            "reason": f"Watcher check failed ({signal}: {type(exc).__name__}); returning {decision}.",
+            "severity": "high",
+            "signals": [signal],
+            "confidence": 0.0,
+            "post_filter_overrode": False,
+            "watcher_latency_ms": 0,
+            "deterministic_findings": [],
+            "raw_watcher_proposal": {},
+        }

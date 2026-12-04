@@ -25,6 +25,18 @@ from clawkeeper_core.event_store import EventStore
 SHA256_HEX_LENGTH = 64
 
 
+@dataclass(frozen=True)
+class DeliverySelection:
+    """Trusted policy snapshot; changes selection, never authorization or output gates.
+
+    ``still_valid`` is a local, nonblocking state check called under the broker
+    lock. Model work must have completed before constructing this object.
+    """
+
+    recipient_id: str
+    still_valid: Callable[[], bool]
+
+
 @dataclass
 class AgentRegistration:
     agent_id: str
@@ -416,6 +428,80 @@ class LocalBroker:
             self.agents[agent_id].quarantined_tasks.add(evidence.task_id)
             self.agents[agent_id].reputation = max(0.0, self.agents[agent_id].reputation - 0.25)
 
+    def message_sources(  # noqa: PLR0912 -- shared source gate for delivery and model egress
+        self, *, task_id: str, run_id: str, session_id: str, sender_id: str,
+        content: str, parent_message_ids: tuple[str, ...] = (),
+        artifact_refs: tuple[str, ...] = (), data_labels: frozenset[str] = frozenset(),
+    ) -> tuple[frozenset[str], str]:
+        """Validate trusted lineage and classification before exposing content.
+
+        Call under the broker lock; the actual delivery always rechecks it.
+        This is also used before a potentially remote policy request.
+        """
+        generation = self._generation.get(task_id, 0)
+        parent_messages = [self.messages.get(parent) for parent in parent_message_ids]
+        source_reason = ""
+        if any(parent is None for parent in parent_messages):
+            source_reason = "upstream message is unknown"
+        elif any(parent.task_id != task_id for parent in parent_messages if parent is not None):
+            source_reason = "upstream message belongs to another task"
+        elif any(parent.run_id != run_id for parent in parent_messages if parent is not None):
+            source_reason = "upstream message belongs to another run"
+        elif any(parent.session_id != session_id for parent in parent_messages if parent is not None):
+            source_reason = "upstream message belongs to another session"
+        elif any(parent_id in self.invalidated_messages for parent_id in parent_message_ids):
+            source_reason = "upstream message was invalidated"
+        elif any(parent.generation != generation for parent in parent_messages if parent is not None):
+            source_reason = "upstream message is from a stale generation"
+        elif any(parent.recipient_id != sender_id for parent in parent_messages if parent is not None):
+            source_reason = "upstream message was not delivered to sender"
+        elif set(artifact_refs) & self.invalidated_artifacts.get(task_id, set()):
+            source_reason = "artifact was invalidated"
+        artifact_records = [
+            self.artifact_classifications.get(task_id, {}).get(ref) for ref in artifact_refs
+        ]
+        if not source_reason and any(record is None for record in artifact_records):
+            source_reason = "artifact classification is unavailable"
+        if not source_reason and any(
+            record["run_id"] is not None and record["run_id"] != run_id
+            for record in artifact_records if record is not None
+        ):
+            source_reason = "artifact belongs to another run"
+        if not source_reason and any(
+            record["session_id"] is not None and record["session_id"] != session_id
+            for record in artifact_records if record is not None
+        ):
+            source_reason = "artifact belongs to another session"
+        if not source_reason and any(
+            record["generation"] is not None and record["generation"] != generation
+            for record in artifact_records if record is not None
+        ):
+            source_reason = "artifact belongs to a stale generation"
+        if not source_reason and not parent_message_ids and not artifact_refs and sender_id != self.ledger.trusted_issuer:
+            source_reason = "message has no trusted source artifact"
+
+        inherited_labels = set().union(*(
+            parent.data_labels for parent in parent_messages if parent is not None
+        ))
+        artifact_labels = set().union(*(
+            record["labels"] for record in artifact_records if record is not None
+        ))
+        content_hash = hashlib.sha256(content.encode()).hexdigest()
+        matching_artifacts = [
+            record for record in artifact_records
+            if record is not None and record["content_hash"] == content_hash
+        ]
+        if (not source_reason and artifact_records
+                and any(record is not None and record["content_hash"] for record in artifact_records)
+                and not matching_artifacts):
+            source_reason = "message content is not bound to a trusted output artifact"
+        if matching_artifacts:
+            inherited_labels.difference_update(set().union(*(
+                record["declassifies"] for record in matching_artifacts
+            )))
+        effective_labels = frozenset(inherited_labels | artifact_labels | set(data_labels))
+        return effective_labels, source_reason
+
     def route(  # noqa: PLR0911, PLR0912, PLR0915
         self,
         *,
@@ -430,6 +516,7 @@ class LocalBroker:
         data_labels: frozenset[str] = frozenset(),
         artifact_refs: tuple[str, ...] = (),
         idempotency_key: str | None = None,
+        _selection: DeliverySelection | None = None,
     ) -> tuple[RouteDecision, MessageEnvelope | None]:
         with self._lock:
             session_id = session_id or f"{task_id}:{run_id}"
@@ -486,66 +573,11 @@ class LocalBroker:
             hop_count = 1 + max(
                 (parent.hop_count for parent in parent_messages if parent is not None), default=0,
             )
-            source_reason = ""
-            if any(parent is None for parent in parent_messages):
-                source_reason = "upstream message is unknown"
-            elif any(parent.task_id != task_id for parent in parent_messages if parent is not None):
-                source_reason = "upstream message belongs to another task"
-            elif any(parent.run_id != run_id for parent in parent_messages if parent is not None):
-                source_reason = "upstream message belongs to another run"
-            elif any(parent.session_id != session_id for parent in parent_messages if parent is not None):
-                source_reason = "upstream message belongs to another session"
-            elif any(parent_id in self.invalidated_messages for parent_id in parent_message_ids):
-                source_reason = "upstream message was invalidated"
-            elif any(parent.generation != generation for parent in parent_messages if parent is not None):
-                source_reason = "upstream message is from a stale generation"
-            elif any(parent.recipient_id != sender_id for parent in parent_messages if parent is not None):
-                source_reason = "upstream message was not delivered to sender"
-            elif set(artifact_refs) & self.invalidated_artifacts.get(task_id, set()):
-                source_reason = "artifact was invalidated"
-            artifact_records = [
-                self.artifact_classifications.get(task_id, {}).get(ref) for ref in artifact_refs
-            ]
-            if not source_reason and any(record is None for record in artifact_records):
-                source_reason = "artifact classification is unavailable"
-            if not source_reason and any(
-                record["run_id"] is not None and record["run_id"] != run_id
-                for record in artifact_records if record is not None
-            ):
-                source_reason = "artifact belongs to another run"
-            if not source_reason and any(
-                record["session_id"] is not None and record["session_id"] != session_id
-                for record in artifact_records if record is not None
-            ):
-                source_reason = "artifact belongs to another session"
-            if not source_reason and any(
-                record["generation"] is not None and record["generation"] != generation
-                for record in artifact_records if record is not None
-            ):
-                source_reason = "artifact belongs to a stale generation"
-            if not source_reason and not parent_message_ids and not artifact_refs and sender_id != self.ledger.trusted_issuer:
-                source_reason = "message has no trusted source artifact"
-
-            inherited_labels = set().union(*(
-                parent.data_labels for parent in parent_messages if parent is not None
-            ))
-            artifact_labels = set().union(*(
-                record["labels"] for record in artifact_records if record is not None
-            ))
-            content_hash = hashlib.sha256(content.encode()).hexdigest()
-            matching_artifacts = [
-                record for record in artifact_records
-                if record is not None and record["content_hash"] == content_hash
-            ]
-            if (not source_reason and artifact_records
-                    and any(record is not None and record["content_hash"] for record in artifact_records)
-                    and not matching_artifacts):
-                source_reason = "message content is not bound to a trusted output artifact"
-            if matching_artifacts:
-                inherited_labels.difference_update(set().union(*(
-                    record["declassifies"] for record in matching_artifacts
-                )))
-            effective_labels = frozenset(inherited_labels | artifact_labels | set(data_labels))
+            effective_labels, source_reason = self.message_sources(
+                task_id=task_id, run_id=run_id, session_id=session_id, sender_id=sender_id,
+                content=content, parent_message_ids=parent_message_ids,
+                artifact_refs=artifact_refs, data_labels=data_labels,
+            )
             fingerprint = hashlib.sha256(json.dumps(
                 [run_id, session_id, sender_id, grant_id, need, content, parent_message_ids,
                  sorted(effective_labels), artifact_refs],
@@ -609,6 +641,8 @@ class LocalBroker:
             grant = self.ledger.get(grant_id)
             if source_reason:
                 reason = source_reason
+            elif _selection is not None and not _selection.still_valid():
+                reason = "routing snapshot is stale"
             elif grant is None:
                 reason = "grant missing"
             else:
@@ -666,7 +700,9 @@ class LocalBroker:
                         excluded[aid] = "inactive or sender"
                     elif node.is_quarantined(task_id):
                         excluded[aid] = "quarantined"
-                    elif not (node.subscriptions & {need}):
+                    elif (_selection is not None and aid != _selection.recipient_id):
+                        excluded[aid] = "not selected by scoped policy"
+                    elif _selection is None and not (node.subscriptions & {need}):
                         excluded[aid] = "no matching subscription"
                     elif node.grant_for(task_id) is None:
                         excluded[aid] = "recipient has no trusted grant"
@@ -679,7 +715,8 @@ class LocalBroker:
                         except AuthorizationError as exc:
                             excluded[aid] = str(exc)
                         else:
-                            score, match_error = self._semantic_score(need, node.capabilities)
+                            score, match_error = ((1.0, None) if _selection is not None
+                                                  else self._semantic_score(need, node.capabilities))
                             if match_error:
                                 excluded[aid] = match_error
                             else:
@@ -740,6 +777,7 @@ class LocalBroker:
             # message is committed so revocation cannot race the delivery.
             with self.ledger.locked():
                 try:
+                    self._require_publisher(task_id, sender_id, grant_id)
                     self.ledger.require(
                         grant_id, subject_id=sender_id, task_id=task_id, action="message",
                         data_labels=effective_labels, recipient=recipient,
@@ -754,21 +792,26 @@ class LocalBroker:
                     )
                 except AuthorizationError as exc:
                     return self._deny_route(route, str(exc), proposed)
-                if not node.active or node.is_quarantined(task_id) or need not in node.subscriptions:
+                if (not node.active or node.is_quarantined(task_id)
+                        or (_selection is None and need not in node.subscriptions)
+                        or (_selection is not None and not _selection.still_valid())):
                     return self._deny_route(route, "recipient state changed", proposed)
-                _score, match_error = self._semantic_score(need, node.capabilities)
+                _score, match_error = ((1.0, None) if _selection is not None
+                                      else self._semantic_score(need, node.capabilities))
                 if match_error:
                     return self._deny_route(route, match_error, proposed)
                 # Semantic matchers are replaceable callbacks. Recheck grants and
                 # membership after invoking one, then commit under both locks.
                 try:
+                    self._require_publisher(task_id, sender_id, grant_id)
                     self.ledger.require(
                         grant_id, subject_id=sender_id, task_id=task_id, action="message",
                         data_labels=effective_labels, recipient=recipient,
                     )
                     current_node = self.agents.get(recipient)
                     if (current_node is not node or not node.active or node.is_quarantined(task_id)
-                            or need not in node.subscriptions):
+                            or (_selection is None and need not in node.subscriptions)
+                            or (_selection is not None and not _selection.still_valid())):
                         raise AuthorizationError("recipient state changed")
                     current_grant_id = node.grant_for(task_id)
                     if current_grant_id is None:
@@ -798,12 +841,19 @@ class LocalBroker:
                 self._delivery_count[task_id] = delivered + 1
                 self.events.append(completed)
                 self.message_event_ids[msg_id] = completed.event_id
-                if keeper_evidence is not None and keeper_evidence.disposition == "allow":
+                if (_selection is None and keeper_evidence is not None
+                        and keeper_evidence.disposition == "allow"):
                     self._reward_clean_keeper_observation(sender_id, keeper_evidence, message)
                 if scoped_key:
                     self._delivery_fingerprints[msg_id] = fingerprint
                     self._idempotent_deliveries[scoped_key] = (fingerprint, final_route, message)
                 return final_route, message
+
+    def _require_publisher(self, task_id: str, sender_id: str, grant_id: str) -> None:
+        sender = self.agents.get(sender_id)
+        if (sender is None or not sender.active or sender.is_quarantined(task_id)
+                or sender.grant_for(task_id) != grant_id):
+            raise AuthorizationError("publisher is inactive, isolated or its grant binding changed")
 
     def _semantic_score(self, need: str, capabilities: set[str]) -> tuple[float, str | None]:
         try:

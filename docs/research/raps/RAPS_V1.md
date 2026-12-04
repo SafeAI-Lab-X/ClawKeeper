@@ -69,7 +69,11 @@ Hermes/Watcher 本轮修复了必需检查错误处理、宿主身份透传及�
 .venv/bin/ruff check clawkeeper_core/coordination experiments/raps
 ```
 
-完整回归需要可用 socket/fork/线程的宿主。2026-12-03 的完整套 `1132 passed / 1 failed / 2 skipped` 是历史结果；后续定向修复与局部通过不能替代完整回归，当前完整套仍未验证。缺 Hermes 依赖的跳过项单独报告；不能用 fake-host 测试替代真实宿主能力。
+2026-12-04 已在可正常使用 socket/fork/线程的宿主执行完整 Python 回归：**1495 passed、2 skipped，63.67 秒，退出码 0**；原始结果见 [JUnit](../../../artifacts/raps_v1/20261204/resumed-full-pytest.xml)，当前验收入口为 [acceptance.json](../../../artifacts/raps_v1/20261204/host-verified/acceptance.json)。两项跳过分别是 `tests/test_hermes_adapter.py:18` 缺少 `hermes-agent`，以及 `tests/test_hermes_plugin_hook.py:17` 无法导入 `hermes_cli.plugins`。该结果验证当前完整离线测试套件的兼容性，不证明真实 Hermes、完整 OpenClaw 宿主或真实模型已经验证。
+
+2026-12-03 的 `1132 passed / 1 failed / 2 skipped`、此前沙箱 socket/HTTP 故障及审批服务断连记录作为历史证据保留；它们不再表示当前完整 Python 回归仍受阻。确定性 v3 对照与机制探测仍使用冻结源码 `bc48f59f972f186c37cb03be5d25888e0e9f3639`，本次完整回归不修改或替代这些实验结果。
+
+同日已对当前源码执行 OpenClaw JS shim → 临时 loopback HTTP 服务往返检查：**7 passed、0 failed，Node 24.18.0，退出码 0**，临时服务已回收。[日志](../../../artifacts/raps_v1/20261204/host-verified/openclaw-shim.log)与[命令/运行记录](../../../artifacts/raps_v1/20261204/host-verified/openclaw-shim.json)保存实际结果；[复现脚本](../../../artifacts/raps_v1/20261204/host-verified/run_openclaw_shim.py)使用本机 VS Code Server 自带 Node 的绝对路径，换机需调整该路径。这验证现有 shim/HTTP 链路，不代表完整 OpenClaw Agent 宿主已经验证。
 
 一条命令运行全部九组确定性开发对照（180 trials），随后独立重读实际数据库审计：
 

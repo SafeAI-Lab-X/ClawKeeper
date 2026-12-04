@@ -1,6 +1,39 @@
 # ClawKeeper Dynamic Collaboration Prototype Progress
 
-## Final local completion audit: 2026-12-04 — source bc48f59
+## Current accepted stage: 2026-12-04 — first-version offline prototype
+
+- Work remains in `.local/raps-integration`, branch `research/raps-integration`;
+  original drafts are preserved. Source frozen at `bc48f59`, experiment snapshot
+  `b27d6a69a665d7b787375753a0d85220a300a40c627a78b5ec9043e3d2daf485`.
+  Current test execution HEAD `1b5299f`; subsequent report changes are docs only.
+- Approval recovered and the full normal-host command actually finished:
+  `timeout 120 .venv/bin/python -m pytest -q -rs --junitxml=artifacts/raps_v1/20261204/resumed-full-pytest.xml`.
+  **1495 passed, 2 skipped / 63.67s, exit 0**. Both skips are missing optional
+  Hermes host modules. Prior four Hermes fixture failures, Watcher HTTP deselect,
+  and fork socketpair failure all have current passing cases; old results retained.
+- Current OpenClaw JS/temporary HTTP roundtrip **7 passed, 0 failed, exit 0**,
+  Node 24.18.0; temporary server reaped. This verifies the shim, not a full host.
+- Read-only reconciliation found all 455 earlier focused cases and 44 explicitly
+  mapped mechanism cases passing in the full suite, plus 72 unchanged source hashes.
+  These overlapping test counts are not added to 1495.
+- Frozen v3 experiment remains **180/180, unknown 0**, independent audit passed;
+  17,685 actual events, 135 outbox records. Each mode clean 10/10; protected modes
+  risk PII 0/10; recovery modes risk legal 5/10 and predeclared recovery 5/5.
+  Thirteen multi-candidate probes and three fake SDK engine cases remain valid.
+  Real API calls remain zero; deterministic trials do not establish model safety.
+- Current acceptance and execution/source binding:
+  `artifacts/raps_v1/20261204/host-verified/{acceptance,completion-audit,full-regression}.json`.
+  All nine hard criteria pass within the first-version offline scope, with two
+  explicit optional-host skips. Historical `resume2` incomplete status is preserved.
+- Stage report: `docs/research/raps/STAGE_REPORT_20261204.md`; design/rollback:
+  `RAPS_V1.md`; new dependency-oriented commit review: `COMMIT_REVIEW.md`.
+  Changes remain local. No push, merge, paid API or external publication.
+- Next research: independent tasks/attack families, multiple authorized candidates,
+  same-engine single-mechanism ablations, fair P-R0 live comparison and budgeted
+  real-model trials. Full Hermes/OpenClaw hosts, remote CI, second-hand BR and
+  multi-host identity are unverified or future scope, not current acceptance claims.
+
+## Historical pre-approval completion audit: 2026-12-04 — source bc48f59
 
 - Current branch `research/raps-integration`, isolated clone `.local/raps-integration`.
   Source commits added: `f118a4b` required message Keeper timeout/type/identity gate;
